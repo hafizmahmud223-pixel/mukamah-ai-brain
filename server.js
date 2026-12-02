@@ -83,10 +83,25 @@ async function requireUser(req, res, next) {
   }
 }
 
-function requireOwner(req, res, next) {
-  const email = String(req.user?.email || "").toLowerCase();
-  if (!OWNER_EMAILS.has(email)) return sendError(res, 403, "এই কাজের অনুমতি নেই।");
-  next();
+async function isOwnerUid(uid) {
+  if (!uid) return false;
+  const userRecord = await admin.auth().getUser(uid);
+  const email = String(userRecord.email || "").trim().toLowerCase();
+  return !userRecord.disabled
+    && userRecord.emailVerified === true
+    && OWNER_EMAILS.has(email);
+}
+
+async function requireOwner(req, res, next) {
+  try {
+    if (!(await isOwnerUid(req.user?.uid))) {
+      return sendError(res, 403, "এই কাজের অনুমতি নেই।");
+    }
+    return next();
+  } catch (error) {
+    console.error("Admin verification error:", error.message);
+    return sendError(res, 403, "Admin পরিচয় যাচাই করা যায়নি।");
+  }
 }
 
 async function accountStatus(uid, anonymous) {
@@ -99,7 +114,7 @@ async function accountStatus(uid, anonymous) {
   const premium = premiumSnap.exists && premiumSnap.data().status === "active";
   const studentSnap = await db.collection("studentApplications").doc(uid).get();
   const student = studentSnap.exists && studentSnap.data().status === "approved";
-  const owner = OWNER_EMAILS.has(String((await admin.auth().getUser(uid)).email || "").toLowerCase());
+  const owner = await isOwnerUid(uid);
   if (owner || premium || student) return { allowed: true, unlimited: true, messages, chats, plan: owner ? "owner" : premium ? "premium" : "student" };
   if (anonymous) return { allowed: messages < 5, unlimited: false, messages, chats, limit: 5, plan: "guest" };
   const chatLimit = chats <= 1 ? 200 : chats <= 3 ? 10 : 0;
@@ -115,8 +130,7 @@ async function reserveMessage(uid, anonymous) {
     const chatCount = Number(data.chatCount || 0);
     const premiumSnap = await tx.get(db.collection("subscriptions").doc(uid));
     const studentSnap = await tx.get(db.collection("studentApplications").doc(uid));
-    const userRecord = await admin.auth().getUser(uid);
-    const owner = OWNER_EMAILS.has(String(userRecord.email || "").toLowerCase());
+    const owner = await isOwnerUid(uid);
     const premium = premiumSnap.exists && premiumSnap.data().status === "active";
     const student = studentSnap.exists && studentSnap.data().status === "approved";
     const limit = anonymous ? 5 : (chatCount <= 1 ? 200 : chatCount <= 3 ? 10 : 0);
