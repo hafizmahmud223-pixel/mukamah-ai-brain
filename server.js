@@ -236,7 +236,7 @@ async function createChat(uid) {
   return chatId;
 }
 
-const SYSTEM_PROMPT = `তুমি MUKAMAH AI — MUKAMAH টিমের তৈরি ও পরিচালিত একটি বন্ধুত্বপূর্ণ, সহায়ক এবং সত্যনিষ্ঠ AI সহকারী।
+const SYSTEM_PROMPT = `তুমি MUKAMAH AI — MUKAMAH টিমের তৈরি ও পরিচালিত একটি বন্ধুত্বপূর্ণ, সহায়ক এবং সত্যনিষ্ঠ AI সহকারী। তোমার মালিক সাজিদ আফনান।
 
 ভাষা ও উপস্থাপন:
 - ব্যবহারকারী যে ভাষায় লিখবে, সেই ভাষাতেই স্বাভাবিক, পরিষ্কার ও প্রাসঙ্গিক উত্তর দেবে। বাংলা প্রশ্নের উত্তরে অকারণে ইংরেজি বাক্য বা ইংরেজি error message লিখবে না।
@@ -500,9 +500,18 @@ app.post("/api/student/apply", requireUser, async (req, res) => {
   try {
     const name = safeText(req.body?.name, 120);
     const institution = safeText(req.body?.institution, 200);
-    const studentId = safeText(req.body?.studentId, 120);
+    const ageValue = Number(req.body?.age);
+    const age = Number.isInteger(ageValue) ? ageValue : 0;
+    const studentClass = safeText(req.body?.class, 80);
     const imageUrl = safeText(req.body?.imageUrl, 1500);
-    if (!name || !institution || !studentId || !imageUrl) return sendError(res, 400, "নাম, প্রতিষ্ঠান, Student ID এবং প্রমাণের ছবি প্রয়োজন।");
+
+    if (!name || !institution || age < 5 || age > 100 || !studentClass || !imageUrl) {
+      return sendError(res, 400, "শিক্ষার্থীর নাম, প্রতিষ্ঠানের নাম, সঠিক বয়স, শ্রেণি এবং Student ID Card-এর ছবি দিন।");
+    }
+    if (!/^https:\/\//i.test(imageUrl)) {
+      return sendError(res, 400, "Student ID Card-এর সঠিক ছবির URL দিন।");
+    }
+
     const ref = db.collection("studentApplications").doc(req.user.uid);
     const result = await db.runTransaction(async transaction => {
       const existing = await transaction.get(ref);
@@ -513,7 +522,8 @@ app.post("/api/student/apply", requireUser, async (req, res) => {
         uid: req.user.uid,
         name,
         institution,
-        studentId,
+        age,
+        class: studentClass,
         imageUrl,
         status: "pending",
         submittedAt: admin.firestore.FieldValue.serverTimestamp()
@@ -726,3 +736,4 @@ app.use((error, _req, res, _next) => {
 });
 
 app.listen(PORT, () => console.log(`Mukamah AI Brain listening on port ${PORT}`));
+  
