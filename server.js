@@ -282,7 +282,7 @@ async function askAI(message, history = []) {
     } catch (error) {
       lastError = error;
       console.error("AI provider failed:", error.message);
-    }
+          }
   }
   throw lastError || new Error("AI providers unavailable");
 }
@@ -424,7 +424,7 @@ app.get("/api/health", (_req, res) => res.json({
   ok: true,
   service: "Mukamah AI Brain",
   firebase: firebaseReady,
-  provider: `${gemini ? "Gemini" : "Gemini unavailable"}${groq ? " + Groq backup" : ""}`,
+    provider: `${gemini ? "Gemini" : "Gemini unavailable"}${groq ? " + Groq backup" : ""}`,
   search: process.env.LANGSEARCH_API_KEY ? "LangSearch" : "not configured"
 }));
 
@@ -565,9 +565,8 @@ app.post("/api/payment/request", requireUser, async (req, res) => {
       if (!studentSnap.exists || studentSnap.data()?.status !== "approved") {
         return sendError(res, 403, "Student Premium পেমেন্টের আগে Student পরিচয় অনুমোদন করাতে হবে।");
       }
-    }
-
-    const requestRef = db.collection("paymentRequests").doc();
+      }
+        const requestRef = db.collection("paymentRequests").doc();
     const indexRef = db.collection("paymentTransactionIds").doc(transactionIndexId(method, transactionId));
 
     await db.runTransaction(async transaction => {
@@ -711,7 +710,6 @@ app.post("/api/admin/reject-payment", requireUser, requireOwner, async (req, res
     return sendError(res, 500, "পেমেন্ট বাতিল করা যায়নি।");
   }
 });
-
 app.post("/api/admin/review-student", requireUser, requireOwner, async (req, res) => {
   try {
     const requestId = safeText(req.body?.requestId, 150);
@@ -729,6 +727,254 @@ app.post("/api/admin/review-student", requireUser, requireOwner, async (req, res
   }
 });
 
+
+// OWNER DASHBOARD: OVERVIEW
+app.get("/api/admin/overview", requireUser, requireOwner, async (_req, res) => {
+  try {
+    const [
+      pendingPayments,
+      pendingStudents,
+      totalStudents,
+      activeSubscriptions
+    ] = await Promise.all([
+      db.collection("paymentRequests").where("status", "==", "pending").count().get(),
+      db.collection("studentApplications").where("status", "==", "pending").count().get(),
+      db.collection("studentApplications").count().get(),
+      db.collection("subscriptions").where("status", "==", "active").count().get()
+    ]);
+
+    return res.json({
+      ok: true,
+      overview: {
+        pendingPayments: pendingPayments.data().count,
+        pendingStudents: pendingStudents.data().count,
+        totalStudents: totalStudents.data().count,
+        activePremiumUsers: activeSubscriptions.data().count
+      }
+    });
+  } catch (error) {
+    console.error("Admin overview:", error);
+    return sendError(res, 500, "Dashboard Overview লোড করা যায়নি।");
+  }
+});
+
+// OWNER DASHBOARD: ACTIVE PREMIUM USERS
+app.get("/api/admin/active-users", requireUser, requireOwner, async (_req, res) => {
+  try {
+    const snapshot = await db.collection("subscriptions")
+      .where("status", "==", "active")
+      .limit(200)
+      .get();
+
+    const users = await Promise.all(snapshot.docs.map(async doc => {
+      const subscription = doc.data() || {};
+      const expiresAt = timestampMillis(subscription.expiresAt);
+      if (expiresAt <= Date.now()) return null;
+
+      let user = null;
+      try {
+        user = await admin.auth().getUser(doc.id);
+      } catch (error) {
+        console.warn("Premium user lookup failed:", doc.id, error.message);
+      }
+
+      return {
+        uid: doc.id,
+        email: user?.email || "",
+        name: user?.displayName || "",
+        disabled: user?.disabled === true,
+        plan: subscription.plan || "",
+        planId: subscription.planId || "",
+        planType: subscription.planType || "regular",
+        amount: Number(subscription.amount || 0),
+        startsAt: timestampMillis(subscription.startsAt),
+        expiresAt,
+        status: "active"
+      };
+    }));
+
+    return res.json({
+      ok: true,
+      users: users.filter(Boolean).sort((a, b) => a.expiresAt - b.expiresAt)
+    });
+  } catch (error) {
+    console.error("Admin active users:", error);
+    return sendError(res, 500, "Active Premium Users লোড করা যায়নি।");
+  }
+});
+
+// OWNER DASHBOARD: APPLICATION AND PAYMENT HISTORY
+app.get("/api/admin/history", requireUser, requireOwner, async (_req, res) => {
+  try {
+    const [paymentSnapshot, studentSnapshot] = await Promise.all([
+      db.collection("paymentRequests").limit(300).get(),
+      db.collection("studentApplications").limit(300).get()
+    ]);
+
+    const payments = paymentSnapshot.docs
+      .map(doc => ({ id: doc.id, type: "payment", ...doc.data() }))
+      .filter(item => item.status !== "pending");
+
+    const students = studentSnapshot.docs
+      .map(doc => ({ id: doc.id, type: "student", ...doc.data() }))
+      .filter(item => item.status !== "pending");
+
+    const history = [...payments, ...students]
+      .sort((a, b) => {
+        const aTime = timestampMillis(a.reviewedAt || a.createdAt || a.submittedAt);
+        const bTime = timestampMillis(b.reviewedAt || b.createdAt || b.submittedAt);
+        return bTime - aTime;
+      })
+      .slice(0, 300);
+
+    return res.json({ ok: true, history });
+  } catch (error) {
+    console.error("Admin history:", error);
+    return sendError(res, 500, "Application ও Payment History লোড করা যায়নি।");
+  }
+});
+
+// OWNER SETTINGS: ONLY NON-SECRET CONFIGURATION IS STORED HERE.
+// API KEYS AND SERVICE ACCOUNT SECRETS MUST REMAIN IN RENDER ENVIRONMENT VARIABLES.
+const OWNER_SETTING_LIMITS = Object.freeze({
+  aiName: 60,
+  systemInstructions: 6000,
+  responseLanguage: 40,
+  responseStyle: 80,
+  paymentNumber: 20,
+  paymentInstructions: 600,
+  brandName: 80,
+  brandDescription: 600,
+  studentEligibility: 1200
+});
+function validateOwnerSettings(input) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    return { error: "সঠিক Settings data দিন।" };
+  }
+
+  const allowed = new Set([
+    ...Object.keys(OWNER_SETTING_LIMITS),
+    "guestDailyLimit",
+    "freeFirstChatLimit",
+    "freeNewChatLimit",
+    "theme"
+  ]);
+  const clean = {};
+
+  for (const [key, value] of Object.entries(input)) {
+    if (!allowed.has(key)) return { error: `এই Setting পরিবর্তন করা যাবে না: ${key}` };
+
+    if (Object.prototype.hasOwnProperty.call(OWNER_SETTING_LIMITS, key)) {
+      if (typeof value !== "string" || value.length > OWNER_SETTING_LIMITS[key]) {
+        return { error: `${key} এর মান সঠিক নয় অথবা অনেক বড়।` };
+      }
+      clean[key] = value.trim();
+      continue;
+    }
+
+    if (["guestDailyLimit", "freeFirstChatLimit", "freeNewChatLimit"].includes(key)) {
+      if (!Number.isInteger(value) || value < 0 || value > 1000) {
+        return { error: `${key} অবশ্যই ০ থেকে ১০০০-এর মধ্যে পূর্ণসংখ্যা হতে হবে।` };
+      }
+      clean[key] = value;
+      continue;
+    }
+
+    if (key === "theme") {
+      if (!["black-gold", "dark", "light"].includes(value)) {
+        return { error: "Theme black-gold, dark অথবা light হতে হবে।" };
+      }
+      clean.theme = value;
+    }
+  }
+
+  if (clean.paymentNumber) {
+    const normalized = normalizeBangladeshNumber(clean.paymentNumber);
+    if (!normalized) return { error: "সঠিক বাংলাদেশি Payment নম্বর দিন।" };
+    clean.paymentNumber = normalized;
+  }
+
+  return { clean };
+}
+
+app.get("/api/admin/settings", requireUser, requireOwner, async (_req, res) => {
+  try {
+    const snap = await db.collection("adminSettings").doc("main").get();
+    return res.json({ ok: true, settings: snap.exists ? snap.data() : {} });
+  } catch (error) {
+    console.error("Admin settings read:", error);
+    return sendError(res, 500, "Owner Settings লোড করা যায়নি।");
+  }
+});
+
+app.put("/api/admin/settings", requireUser, requireOwner, async (req, res) => {
+  try {
+    const validation = validateOwnerSettings(req.body?.settings);
+    if (validation.error) return sendError(res, 400, validation.error);
+
+    const clean = validation.clean;
+    await db.collection("adminSettings").doc("main").set({
+      ...clean,
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedBy: req.user.uid
+    }, { merge: true });
+
+    return res.json({ ok: true, saved: Object.keys(clean) });
+  } catch (error) {
+    console.error("Admin settings save:", error);
+    return sendError(res, 500, "Owner Settings সংরক্ষণ করা যায়নি।");
+  }
+});
+
+// OWNER SUBSCRIPTION CONTROL: REVOKE OR EXTEND AN EXISTING SUBSCRIPTION.
+app.post("/api/admin/subscription-control", requireUser, requireOwner, async (req, res) => {
+  try {
+    const uid = safeText(req.body?.uid, 128);
+    const action = safeText(req.body?.action, 20).toLowerCase();
+    if (!uid) return sendError(res, 400, "User UID দিতে হবে।");
+    if (!["revoke", "extend"].includes(action)) {
+      return sendError(res, 400, "Action revoke অথবা extend হতে হবে।");
+    }
+
+    const ref = db.collection("subscriptions").doc(uid);
+    const snap = await ref.get();
+    if (!snap.exists) return sendError(res, 404, "Subscription পাওয়া যায়নি।");
+
+    if (action === "revoke") {
+      await ref.set({
+        status: "revoked",
+        revokedAt: admin.firestore.FieldValue.serverTimestamp(),
+        revokedBy: req.user.uid
+      }, { merge: true });
+      return res.json({ ok: true, status: "revoked" });
+    }
+
+    const days = Number(req.body?.days);
+    if (!Number.isInteger(days) || days < 1 || days > 365) {
+      return sendError(res, 400, "Extend days ১ থেকে ৩৬৫-এর মধ্যে হতে হবে।");
+    }
+
+    const current = snap.data() || {};
+    const currentExpiry = timestampMillis(current.expiresAt);
+    const base = Math.max(Date.now(), currentExpiry);
+    const expiresAt = admin.firestore.Timestamp.fromMillis(
+      base + days * 24 * 60 * 60 * 1000
+    );
+
+    await ref.set({
+      status: "active",
+      expiresAt,
+      extendedAt: admin.firestore.FieldValue.serverTimestamp(),
+      extendedBy: req.user.uid
+    }, { merge: true });
+
+    return res.json({ ok: true, status: "active", expiresAt: expiresAt.toDate().toISOString() });
+  } catch (error) {
+    console.error("Admin subscription control:", error);
+    return sendError(res, 500, "Subscription পরিবর্তন করা যায়নি।");
+  }
+});
+
 app.use((error, _req, res, _next) => {
   console.error("Unhandled server error:", error);
   if (res.headersSent) return;
@@ -737,3 +983,4 @@ app.use((error, _req, res, _next) => {
 
 app.listen(PORT, () => console.log(`Mukamah AI Brain listening on port ${PORT}`));
   
+      
