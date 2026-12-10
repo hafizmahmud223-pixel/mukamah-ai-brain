@@ -907,7 +907,7 @@ app.get("/api/admin/ai-providers", requireUser, requireOwner, async (_req, res) 
 app.put("/api/admin/ai-providers", requireUser, requireOwner, async (req, res) => {
   try {
     const input = req.body || {};
-    if (!Array.isArray(input.providers) || input.providers.length > 20) return sendError(res, 400, "সর্বোচ্চ ২০টি AI Provider দিতে পারবে।");
+    if (!Array.isArray(input.providers)) return sendError(res, 400, "AI Provider তালিকা সঠিক নয়।");
     const ref = db.collection("adminSettings").doc("aiProviders");
     const existingSnap = await ref.get();
     const oldConfig = existingSnap.exists ? existingSnap.data() : {};
