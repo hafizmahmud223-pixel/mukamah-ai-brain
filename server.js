@@ -886,7 +886,10 @@ const OWNER_SETTING_LIMITS = Object.freeze({
   paymentNumber: 20,
   paymentInstructions: 600,
   brandName: 80,
-  brandDes// OWNER AI PROVIDERS: API KEYS ARE ENCRYPTED AT REST AND NEVER RETURNED.
+  brandDescription: 600,
+  studentEligibility: 1200
+});
+// OWNER AI PROVIDERS: API KEYS ARE ENCRYPTED AT REST AND NEVER RETURNED.
 function publicAIProvider(provider) {
   return { id: provider.id, name: provider.name, baseURL: provider.baseURL, model: provider.model, enabled: provider.enabled === true, hasApiKey: Boolean(provider.encryptedApiKey) };
 }
@@ -1027,6 +1030,7 @@ app.put("/api/admin/settings", requireUser, requireOwner, async (req, res) => {
     return sendError(res, 500, "Owner Settings সংরক্ষণ করা যায়নি।");
   }
 });
+
 
 // OWNER SUBSCRIPTION CONTROL: REVOKE OR EXTEND AN EXISTING SUBSCRIPTION.
 app.post("/api/admin/subscription-control", requireUser, requireOwner, async (req, res) => {
