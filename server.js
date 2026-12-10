@@ -949,9 +949,6 @@ app.put("/api/admin/ai-providers", requireUser, requireOwner, async (req, res) =
   }
 });
 
-cription: 600,
-  studentEligibility: 1200
-});
 function validateOwnerSettings(input) {
   if (!input || typeof input !== "object" || Array.isArray(input)) {
     return { error: "সঠিক Settings data দিন।" };
