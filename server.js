@@ -288,24 +288,90 @@ function normalizeProviderBaseURL(value) {
   }
   return parsed.toString().replace(/\/$/, "");
 }
-async function getAIProviderAttempts() {
-  const attempts = [];
+function environmentAIProviders() {
+  const providers = [];
+  if (process.env.GEMINI_API_KEY) providers.push({
+    id: "gemini",
+    name: "Gemini",
+    baseURL: "https://generativelanguage.googleapis.com/v1beta/openai/",
+    model: process.env.GEMINI_MODEL || "gemini-2.5-flash",
+    enabled: true,
+    credentialSource: "environment"
+  });
+  if (process.env.GROQ_API_KEY) providers.push({
+    id: "groq",
+    name: "Groq",
+    baseURL: "https://api.groq.com/openai/v1",
+    model: process.env.GROQ_MODEL || "openai/gpt-oss-20b",
+    enabled: true,
+    credentialSource: "environment"
+  });
+  return providers;
+}
+
+async function getConfiguredAIProviders() {
+  let stored = [];
+  let activeProviderId = "";
   if (firebaseReady) {
     const snap = await db.collection("adminSettings").doc("aiProviders").get();
     const config = snap.exists ? snap.data() : {};
-    const providers = Array.isArray(config.providers) ? config.providers : [];
-    const ordered = [...providers.filter(p => p.id === config.activeProviderId), ...providers.filter(p => p.id !== config.activeProviderId)];
-    for (const provider of ordered) {
-      if (!provider.enabled || !provider.encryptedApiKey || !provider.baseURL || !provider.model) continue;
-      try {
-        attempts.push({ name: safeText(provider.name, 60) || provider.id, client: new OpenAI({ apiKey: decryptProviderApiKey(provider.encryptedApiKey), baseURL: provider.baseURL }), model: provider.model });
-      } catch (error) {
-        console.error("Configured AI provider could not be loaded:", provider.id, error.message);
-      }
+    stored = Array.isArray(config.providers) ? config.providers : [];
+    activeProviderId = safeText(config.activeProviderId, 64);
+  }
+
+  const storedById = new Map(stored.map(provider => [provider.id, provider]));
+  const merged = environmentAIProviders().map(envProvider => {
+    const saved = storedById.get(envProvider.id) || {};
+    storedById.delete(envProvider.id);
+    return {
+      ...envProvider,
+      name: safeText(saved.name, 60) || envProvider.name,
+      baseURL: safeText(saved.baseURL, 500) || envProvider.baseURL,
+      model: safeText(saved.model, 160) || envProvider.model,
+      enabled: typeof saved.enabled === "boolean" ? saved.enabled : true,
+      encryptedApiKey: null,
+      credentialSource: "environment"
+    };
+  });
+
+  for (const provider of storedById.values()) {
+    merged.push({ ...provider, credentialSource: "encrypted" });
+  }
+  return { providers: merged, activeProviderId };
+}
+
+function providerHasCredential(provider) {
+  if (provider.id === "gemini") return Boolean(process.env.GEMINI_API_KEY);
+  if (provider.id === "groq") return Boolean(process.env.GROQ_API_KEY);
+  return Boolean(provider.encryptedApiKey);
+}
+
+function providerClient(provider) {
+  const apiKey = provider.id === "gemini" ? process.env.GEMINI_API_KEY
+    : provider.id === "groq" ? process.env.GROQ_API_KEY
+    : decryptProviderApiKey(provider.encryptedApiKey);
+  return new OpenAI({ apiKey, baseURL: provider.baseURL });
+}
+
+async function getAIProviderAttempts() {
+  const { providers, activeProviderId } = await getConfiguredAIProviders();
+  const ordered = [
+    ...providers.filter(provider => provider.id === activeProviderId),
+    ...providers.filter(provider => provider.id !== activeProviderId)
+  ];
+  const attempts = [];
+  for (const provider of ordered) {
+    if (!provider.enabled || !providerHasCredential(provider) || !provider.baseURL || !provider.model) continue;
+    try {
+      attempts.push({
+        name: safeText(provider.name, 60) || provider.id,
+        client: providerClient(provider),
+        model: provider.model
+      });
+    } catch (error) {
+      console.error("Configured AI provider could not be loaded:", provider.id, error.message);
     }
   }
-  if (gemini) attempts.push({ name: "Gemini backup", client: gemini, model: process.env.GEMINI_MODEL || "gemini-2.5-flash" });
-  if (groq) attempts.push({ name: "Groq backup", client: groq, model: process.env.GROQ_MODEL || "openai/gpt-oss-20b" });
   return attempts;
 }
 async function askAI(message, history = []) {
@@ -891,14 +957,24 @@ const OWNER_SETTING_LIMITS = Object.freeze({
 });
 // OWNER AI PROVIDERS: API KEYS ARE ENCRYPTED AT REST AND NEVER RETURNED.
 function publicAIProvider(provider) {
-  return { id: provider.id, name: provider.name, baseURL: provider.baseURL, model: provider.model, enabled: provider.enabled === true, hasApiKey: Boolean(provider.encryptedApiKey) };
+  return {
+    id: provider.id,
+    name: provider.name,
+    baseURL: provider.baseURL,
+    model: provider.model,
+    enabled: provider.enabled === true,
+    hasApiKey: providerHasCredential(provider)
+  };
 }
 app.get("/api/admin/ai-providers", requireUser, requireOwner, async (_req, res) => {
   try {
-    const snap = await db.collection("adminSettings").doc("aiProviders").get();
-    const config = snap.exists ? snap.data() : {};
+    const config = await getConfiguredAIProviders();
     res.set("Cache-Control", "no-store");
-    return res.json({ ok: true, activeProviderId: config.activeProviderId || "", providers: (Array.isArray(config.providers) ? config.providers : []).map(publicAIProvider) });
+    return res.json({
+      ok: true,
+      activeProviderId: config.activeProviderId,
+      providers: config.providers.map(publicAIProvider)
+    });
   } catch (error) {
     console.error("Admin AI providers read:", error.message);
     return sendError(res, 500, "AI Provider Settings লোড করা যায়নি।");
@@ -912,37 +988,80 @@ app.put("/api/admin/ai-providers", requireUser, requireOwner, async (req, res) =
     const existingSnap = await ref.get();
     const oldConfig = existingSnap.exists ? existingSnap.data() : {};
     const existing = new Map((Array.isArray(oldConfig.providers) ? oldConfig.providers : []).map(p => [p.id, p]));
+    const environmentIds = new Set(environmentAIProviders().map(provider => provider.id));
     const seen = new Set();
     const providers = [];
+
     for (const item of input.providers) {
-      const id = safeText(item?.id, 64), name = safeText(item?.name, 60), model = safeText(item?.model, 160);
-      if (!/^[a-zA-Z0-9_-]{1,64}$/.test(id) || seen.has(id)) return sendError(res, 400, "প্রতিটি Provider-এর ID আলাদা এবং সঠিক হতে হবে।");
+      const id = safeText(item?.id, 64);
+      const name = safeText(item?.name, 60);
+      const model = safeText(item?.model, 160);
+      if (!/^[a-zA-Z0-9_-]{1,64}$/.test(id) || seen.has(id)) {
+        return sendError(res, 400, "প্রতিটি Provider-এর ID আলাদা এবং সঠিক হতে হবে।");
+      }
       seen.add(id);
-      if (!name || !model || typeof item.enabled !== "boolean") return sendError(res, 400, "Provider-এর নাম, Model এবং Enabled অবস্থা দিতে হবে।");
+      if (!name || !model || typeof item.enabled !== "boolean") {
+        return sendError(res, 400, "Provider-এর নাম, Model এবং Enabled অবস্থা দিতে হবে।");
+      }
       let baseURL;
-      try { baseURL = normalizeProviderBaseURL(item.baseURL); } catch (error) { return sendError(res, 400, error.message); }
+      try { baseURL = normalizeProviderBaseURL(item.baseURL); }
+      catch (error) { return sendError(res, 400, error.message); }
+
       const previous = existing.get(id);
       let encryptedApiKey = previous?.encryptedApiKey || null;
-      if (item.removeApiKey === true) encryptedApiKey = null;
-      const newApiKey = typeof item.apiKey === "string" ? item.apiKey.trim() : "";
-      if (newApiKey) {
-        if (newApiKey.length > 8000) return sendError(res, 400, "API Key অনেক বড়।");
-        try { encryptedApiKey = encryptProviderApiKey(newApiKey); }
-        catch (error) {
-          console.error("Provider key encryption unavailable:", error.message);
-          return sendError(res, 503, "API Key নিরাপদে সংরক্ষণের ব্যবস্থা প্রস্তুত নয়।");
+
+      if (environmentIds.has(id)) {
+        const envProvider = environmentAIProviders().find(provider => provider.id === id);
+        if (!envProvider) return sendError(res, 400, "এই Environment Provider-এর API Key সার্ভারে নেই।");
+        if (item.removeApiKey === true) {
+          return sendError(res, 400, "Environment Provider-এর API Key Render Environment থেকে পরিচালিত হয়।");
+        }
+        // Built-in provider secrets remain in Render environment variables.
+        encryptedApiKey = null;
+      } else {
+        if (item.removeApiKey === true) encryptedApiKey = null;
+        const newApiKey = typeof item.apiKey === "string" ? item.apiKey.trim() : "";
+        if (newApiKey) {
+          if (newApiKey.length > 8000) return sendError(res, 400, "API Key অনেক বড়।");
+          try { encryptedApiKey = encryptProviderApiKey(newApiKey); }
+          catch (error) {
+            console.error("Provider key encryption unavailable:", error.message);
+            return sendError(res, 503, "API Key নিরাপদে সংরক্ষণের ব্যবস্থা প্রস্তুত নয়।");
+          }
+        }
+        if (!encryptedApiKey) {
+          return sendError(res, 400, "নতুন Provider সংরক্ষণের আগে API Key দিতে হবে।");
         }
       }
+
       providers.push({ id, name, baseURL, model, enabled: item.enabled, encryptedApiKey });
     }
+
     const activeProviderId = safeText(input.activeProviderId, 64);
     if (activeProviderId) {
-      const active = providers.find(p => p.id === activeProviderId);
-      if (!active || !active.enabled || !active.encryptedApiKey) return sendError(res, 400, "Active Provider চালু থাকতে হবে এবং তার API Key সংরক্ষিত থাকতে হবে।");
+      const active = providers.find(provider => provider.id === activeProviderId);
+      const hasCredential = active && (
+        environmentIds.has(active.id)
+          ? (active.id === "gemini" ? Boolean(process.env.GEMINI_API_KEY) : Boolean(process.env.GROQ_API_KEY))
+          : Boolean(active.encryptedApiKey)
+      );
+      if (!active || !active.enabled || !hasCredential) {
+        return sendError(res, 400, "Active Provider চালু থাকতে হবে এবং তার API Key সংরক্ষিত থাকতে হবে।");
+      }
     }
-    await ref.set({ activeProviderId, providers, updatedAt: admin.firestore.FieldValue.serverTimestamp(), updatedBy: req.user.uid });
+
+    await ref.set({
+      activeProviderId,
+      providers,
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedBy: req.user.uid
+    });
     res.set("Cache-Control", "no-store");
-    return res.json({ ok: true, activeProviderId, providers: providers.map(publicAIProvider) });
+    return res.json({
+      ok: true,
+      activeProviderId,
+      providers: (await getConfiguredAIProviders()).providers.map(publicAIProvider)
+    });
   } catch (error) {
     console.error("Admin AI providers save:", error.message);
     return sendError(res, 500, "AI Provider Settings সংরক্ষণ করা যায়নি।");
