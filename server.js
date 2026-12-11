@@ -1503,9 +1503,9 @@ function versionedProviderBaseURL(value, version) {
   const url = new URL(safeText(value, 500));
   const segments = url.pathname.split("/").filter(Boolean);
   if (segments[segments.length - 1] !== version) {
-    url.pathname = url.pathname.replace(/\\/+$/, "") + "/" + version;
+    url.pathname = url.pathname.replace(/\/+$/, "") + "/" + version;
   }
-  return url.toString().replace(/\\/$/, "");
+  return url.toString().replace(/\/$/, "");
 }
 
 async function runAnthropicMessage(provider, content, maxTokens = 3000) {
