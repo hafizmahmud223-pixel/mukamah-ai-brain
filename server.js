@@ -11,6 +11,7 @@ import { parseVisionImageData, extractOpenAIVisionText, extractGeminiVisionText 
 import { videoOperationDocId, isValidVeoOperationName, normalizeGcsPrefix, isGcsUriWithinPrefix, extractVeoVideoResult, readJsonResponseLimited, readResponseBytesLimited } from "./video-generation-adapter.js";
 import { parseVideoUnderstandingData, extractGeminiVideoUnderstandingText, buildGeminiVideoModelMetadataURL } from "./video-understanding-adapter.js";
 import { parseAudioTranscriptionData, extractTranscriptionText, readSpeechOutputBytes } from "./audio-adapter.js";
+import { buildRealtimeClientSecretRequest, buildRealtimeClientSecretURL, extractRealtimeClientSecret } from "./realtime-voice-adapter.js";
 
 dotenv.config();
 
@@ -2054,51 +2055,56 @@ app.post("/api/code/execute", requireUser, requireEnabledAPICategory("code-execu
   }
 });
 
-// REAL-TIME VOICE: mint a short-lived client secret; the long-lived API key stays server-side.
+// REAL-TIME VOICE: issue a short-lived client secret; the permanent API key never leaves the server.
 app.post("/api/voice/session", requireUser, requireEnabledAPICategory("realtime-voice"), async (req, res) => {
   const startedAt = Date.now();
   if (!firebaseReady) return sendError(res, 503, "Real-time Voice database প্রস্তুত নয়।");
   try {
+    const providers = await getEnabledOpenAIProviders("realtime-voice");
+    if (!providers.length) return sendError(res, 503, "Real-time Voice-এর OpenAI Realtime Provider চালু নেই।");
+    const requestConfig = buildRealtimeClientSecretRequest({
+      voice: req.body?.voice,
+      instructions: req.body?.instructions
+    });
     const quota = await reserveMessage(req.user.uid, req.isAnonymous);
     if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
-    const providers = await getEnabledOpenAIProviders("realtime-voice");
-    if (!providers.length) return sendError(res, 503, "Real-time Voice-এর OpenAI-compatible Provider চালু নেই।");
-    const voice = safeText(req.body?.voice, 40) || "alloy";
-    const instructions = safeText(req.body?.instructions, 1500) || "You are a helpful voice assistant. Respond naturally and clearly.";
     let lastError;
     for (const provider of providers) {
       const t = Date.now();
       try {
-        const base = new URL(provider.baseURL);
-        if (base.hostname !== "api.openai.com" || !base.pathname.replace(/\/$/, "").endsWith("/v1")) {
-          throw new Error("Real-time Voice currently requires the official OpenAI Realtime API base URL");
+        const url = buildRealtimeClientSecretURL(provider.baseURL);
+        if (!/^[A-Za-z0-9._:-]{1,120}$/.test(String(provider.model || ""))) {
+          throw new Error("Configured Realtime model name is invalid");
         }
         const apiKey = decryptProviderApiKey(provider.encryptedApiKey);
-        const response = await fetch(base.toString().replace(/\/$/, "") + "/realtime/client_secrets", {
+        const response = await fetch(url, {
           method: "POST",
           headers: { "Content-Type": "application/json", Authorization: "Bearer " + apiKey },
           body: JSON.stringify({
             session: {
               type: "realtime",
               model: provider.model,
-              audio: { output: { voice } },
-              instructions
+              audio: { output: { voice: requestConfig.voice } },
+              instructions: requestConfig.instructions
             }
           }),
+          redirect: "error",
           signal: AbortSignal.timeout(15000)
         });
         const payload = await response.json().catch(() => ({}));
-        if (!response.ok || !payload?.value) {
+        if (!response.ok) {
           const error = new Error("Realtime client secret creation failed");
           error.status = response.status;
           throw error;
         }
+        const secret = extractRealtimeClientSecret(payload);
         await logCapability("realtime-voice", provider, "success", "REALTIME_SESSION_CREATED", "Ephemeral voice session created.", Date.now() - t, req.user.uid);
-        res.set("Cache-Control", "no-store");
+        res.set("Cache-Control", "no-store, max-age=0");
+        res.set("Pragma", "no-cache");
         return res.json({
           ok: true,
-          clientSecret: payload.value,
-          expiresAt: payload.expires_at || null,
+          clientSecret: secret.value,
+          expiresAt: secret.expiresAt,
           model: safeText(provider.model, 120),
           provider: safeText(provider.name, 80),
           quota,

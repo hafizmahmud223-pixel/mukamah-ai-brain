@@ -7,6 +7,7 @@ import { parseVisionImageData, extractOpenAIVisionText, extractGeminiVisionText 
 import { videoOperationDocId, isValidVeoOperationName, normalizeGcsPrefix, isGcsUriWithinPrefix, extractVeoVideoResult, readResponseBytesLimited } from "./video-generation-adapter.js";
 import { parseVideoUnderstandingData, extractGeminiVideoUnderstandingText, buildGeminiVideoModelMetadataURL } from "./video-understanding-adapter.js";
 import { parseAudioTranscriptionData, extractTranscriptionText, readSpeechOutputBytes } from "./audio-adapter.js";
+import { buildRealtimeClientSecretRequest, buildRealtimeClientSecretURL, extractRealtimeClientSecret } from "./realtime-voice-adapter.js";
 const categories=["image-generation","image-understanding","video-generation","video-understanding","web-search","web-browsing","speech-to-text","text-to-speech","realtime-voice","pdf-document","ocr","translation","audio-understanding","music-generation","embeddings-vector","moderation","code-execution"];
 test("registry exposes all 17 non-chat capability categories",()=>assert.deepEqual(getAPIAdapterCatalog().map(x=>x.categoryId),categories));
 test("implemented adapters are available for supported category pairs",()=>{
@@ -189,4 +190,27 @@ test("Text-to-Speech rejects empty, mismatched and oversized provider audio",asy
  await assert.rejects(readSpeechOutputBytes(new Response(Buffer.from("not audio")),"mp3",100),/signature/);
  await assert.rejects(readSpeechOutputBytes(new Response(Buffer.from("ID3\x04\x00\x00\x00\x00\x00\x00")),"mp3",4),/size limit/);
  await assert.rejects(readSpeechOutputBytes(new Response(Buffer.from("ID3\x04\x00\x00\x00\x00\x00\x00"),{headers:{"content-type":"text/html"}}),"mp3",100),/content type/);
+});
+
+
+test("Realtime Voice adapter restricts the official endpoint and safe voice options",()=>{
+ const endpoint=buildRealtimeClientSecretURL("https://api.openai.com/v1/");
+ assert.equal(endpoint.href,"https://api.openai.com/v1/realtime/client_secrets");
+ for(const base of ["http://api.openai.com/v1","https://evil.example/v1","https://api.openai.com/v1?x=1","https://user:pass@api.openai.com/v1","https://api.openai.com:8443/v1"]) assert.throws(()=>buildRealtimeClientSecretURL(base));
+ assert.deepEqual(buildRealtimeClientSecretRequest({voice:"marin",instructions:"  Speak naturally.  "}),{voice:"marin",instructions:"Speak naturally."});
+ assert.equal(buildRealtimeClientSecretRequest({}).voice,"alloy");
+ assert.throws(()=>buildRealtimeClientSecretRequest({voice:"unknown"}));
+ assert.equal(buildRealtimeClientSecretRequest({instructions:"x".repeat(2000)}).instructions.length,1500);
+});
+
+test("Realtime Voice adapter validates ephemeral secret and bounded expiry",()=>{
+ const now=2000000000;
+ assert.deepEqual(extractRealtimeClientSecret({value:"ek_test_0123456789abcdef",expires_at:now+600},now),{value:"ek_test_0123456789abcdef",expiresAt:now+600});
+ for(const payload of [
+  {value:"short",expires_at:now+60},
+  {value:"ek_test_0123456789abcdef",expires_at:now},
+  {value:"ek_test_0123456789abcdef",expires_at:now+3601},
+  {value:"ek_test_0123456789abcdef",expires_at:"tomorrow"},
+  {value:"ek_test_0123456789abcdef<script>",expires_at:now+60}
+ ]) assert.throws(()=>extractRealtimeClientSecret(payload,now));
 });
