@@ -44,8 +44,8 @@ const CATEGORY_ADAPTERS = Object.freeze({
   "image-understanding": ["openai-compatible", "gemini-native", "anthropic-messages", "custom-rest"],
   "video-generation": ["vertex-ai-service-account", "custom-rest"],
   "video-understanding": ["gemini-native", "custom-rest"],
-  "web-search": ["custom-rest"],
-  "web-browsing": ["custom-rest"],
+  "web-search": ["gemini-native", "custom-rest"],
+  "web-browsing": ["gemini-native", "custom-rest"],
   "speech-to-text": ["openai-compatible", "custom-rest"],
   "text-to-speech": ["openai-compatible", "custom-rest"],
   "realtime-voice": ["custom-rest"],
@@ -61,7 +61,7 @@ const CATEGORY_ADAPTERS = Object.freeze({
 
 function setCapabilityStatus(categoryId, id, adapter) {
   const openAIReady = id === "openai-compatible"
-    && ["image-understanding", "image-generation", "speech-to-text", "text-to-speech", "translation", "embeddings-vector", "moderation", "ocr"].includes(categoryId);
+    && ["image-understanding", "image-generation", "speech-to-text", "text-to-speech", "translation", "embeddings-vector", "moderation", "ocr", "realtime-voice"].includes(categoryId);
   const geminiReady = id === "gemini-native"
     && ["image-understanding", "video-understanding", "web-search", "web-browsing", "pdf-document", "audio-understanding", "translation", "ocr"].includes(categoryId);
   const anthropicReady = id === "anthropic-messages"
@@ -81,6 +81,7 @@ function setCapabilityStatus(categoryId, id, adapter) {
     "pdf-document": "PDF analysis endpoint available through Gemini native and Anthropic Messages protocols.",
     "audio-understanding": "Gemini native audio understanding endpoint available; selected model and audio format must be supported.",
     "speech-to-text": "Audio transcription endpoint available; selected model must support audio transcription.",
+    "realtime-voice": "OpenAI Realtime ephemeral client-secret endpoint available; official Realtime model required.",
     "text-to-speech": "Speech generation endpoint available; selected model must support audio output.",
     "translation": "Translation endpoint available through OpenAI-compatible, Gemini native and Anthropic Messages protocols.",
     "embeddings-vector": "Embedding endpoint available; selected model must support embeddings.",
