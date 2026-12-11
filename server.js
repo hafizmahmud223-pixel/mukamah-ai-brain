@@ -1239,6 +1239,164 @@ app.put("/api/admin/api-providers", requireUser, requireOwner, async (req, res) 
   }
 });
 
+// OWNER UNIVERSAL API CONNECTION TESTS AND ERROR HISTORY.
+// Tests use the provider's OpenAI-compatible Models endpoint (no generation request).
+function safeProviderTestError(error) {
+  const status = Number(error?.status || error?.response?.status || 0);
+  if (status === 401 || status === 403) return { code: "AUTH_ERROR", message: "API Key গ্রহণ করা হয়নি। Key ও Provider permissions যাচাই করো।" };
+  if (status === 404) return { code: "ENDPOINT_NOT_FOUND", message: "Models endpoint পাওয়া যায়নি। API Base URL যাচাই করো।" };
+  if (status === 429) return { code: "RATE_LIMITED", message: "Provider rate limit দিয়েছে। কিছুক্ষণ পরে আবার চেষ্টা করো।" };
+  if (status >= 500) return { code: "PROVIDER_ERROR", message: "Provider সার্ভারে সমস্যা হয়েছে। পরে আবার চেষ্টা করো।" };
+  if (error?.name === "APIConnectionTimeoutError" || error?.code === "ETIMEDOUT" || error?.code === "ECONNABORTED") {
+    return { code: "TIMEOUT", message: "Provider নির্ধারিত সময়ে উত্তর দেয়নি।" };
+  }
+  if (error?.code === "ENOTFOUND" || error?.code === "ECONNREFUSED") {
+    return { code: "CONNECTION_ERROR", message: "Provider host-এ সংযোগ করা যায়নি। API URL যাচাই করো।" };
+  }
+  return { code: "TEST_FAILED", message: "সংযোগ পরীক্ষা ব্যর্থ হয়েছে। API URL, Key ও Protocol যাচাই করো।" };
+}
+
+async function writeUniversalAPIProviderLog(categoryId, entry) {
+  await db.collection("adminSettings")
+    .doc("apiProviderLogs_" + categoryId)
+    .collection("entries")
+    .add({
+      ...entry,
+      createdAt: admin.firestore.FieldValue.serverTimestamp()
+    });
+}
+
+app.post("/api/admin/api-providers/test", requireUser, requireOwner, async (req, res) => {
+  const startedAt = Date.now();
+  let categoryId = "";
+  let providerId = "";
+  let providerName = "";
+  try {
+    if (!firebaseReady) return sendError(res, 503, "API Provider database প্রস্তুত নয়।");
+    categoryId = safeText(req.body?.categoryId, 64);
+    providerId = safeText(req.body?.providerId, 64);
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(categoryId) || !/^[a-zA-Z0-9_-]{1,64}$/.test(providerId)) {
+      return sendError(res, 400, "সঠিক Category ID ও Provider ID দিতে হবে।");
+    }
+    if (categoryId === "chat-text") {
+      return sendError(res, 400, "Chat & Text AI আগের AI Provider Manager থেকেই পরীক্ষা করতে হবে।");
+    }
+    const category = await getAPICategoryById(categoryId);
+    if (!category) return sendError(res, 404, "API Category পাওয়া যায়নি。");
+
+    const configSnap = await db.collection("adminSettings").doc("apiProviders_" + categoryId).get();
+    const providers = configSnap.exists && Array.isArray(configSnap.data()?.providers)
+      ? configSnap.data().providers : [];
+    const provider = providers.find(item => item.id === providerId);
+    if (!provider) return sendError(res, 404, "এই Category-তে Provider পাওয়া যায়নি।");
+    providerName = safeText(provider.name, 80);
+    if (provider.protocol !== "openai-compatible") {
+      return sendError(res, 400, "এই ধাপে শুধু openai-compatible Provider পরীক্ষা করা যাবে।");
+    }
+    if (!provider.encryptedApiKey) return sendError(res, 400, "এই Provider-এর API Key সংরক্ষিত নেই।");
+
+    const apiKey = decryptProviderApiKey(provider.encryptedApiKey);
+    const client = new OpenAI({
+      apiKey,
+      baseURL: provider.baseURL,
+      timeout: 12000,
+      maxRetries: 0
+    });
+    await client.models.list();
+
+    const durationMs = Date.now() - startedAt;
+    await writeUniversalAPIProviderLog(categoryId, {
+      providerId,
+      providerName,
+      result: "success",
+      code: "CONNECTED",
+      message: "Models endpoint সফলভাবে উত্তর দিয়েছে।",
+      durationMs,
+      testedBy: req.user.uid
+    });
+    res.set("Cache-Control", "no-store");
+    return res.json({
+      ok: true,
+      categoryId,
+      providerId,
+      result: "success",
+      message: "Provider-এর Models endpoint-এ সংযোগ সফল হয়েছে।",
+      durationMs
+    });
+  } catch (error) {
+    const safeError = safeProviderTestError(error);
+    const durationMs = Date.now() - startedAt;
+    if (categoryId && providerId && firebaseReady) {
+      try {
+        await writeUniversalAPIProviderLog(categoryId, {
+          providerId,
+          providerName,
+          result: "error",
+          code: safeError.code,
+          message: safeError.message,
+          status: Number(error?.status || error?.response?.status || 0) || null,
+          durationMs,
+          testedBy: req.user?.uid || ""
+        });
+      } catch (logError) {
+        console.error("Universal API provider log write failed:", logError.message);
+      }
+    }
+    console.error("Universal API provider connection test failed:", safeError.code);
+    return res.status(502).json({
+      ok: false,
+      categoryId,
+      providerId,
+      result: "error",
+      code: safeError.code,
+      error: safeError.message,
+      durationMs
+    });
+  }
+});
+
+app.get("/api/admin/api-provider-logs", requireUser, requireOwner, async (req, res) => {
+  try {
+    if (!firebaseReady) return sendError(res, 503, "API Provider database প্রস্তুত নয়।");
+    const categoryId = safeText(req.query.categoryId, 64);
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(categoryId)) {
+      return sendError(res, 400, "সঠিক API Category ID দিতে হবে।");
+    }
+    if (categoryId === "chat-text") {
+      return sendError(res, 400, "Chat & Text AI-এর লগ আগের AI Provider Manager-এর জন্য আলাদা।");
+    }
+    const category = await getAPICategoryById(categoryId);
+    if (!category) return sendError(res, 404, "API Category পাওয়া যায়নি।");
+    const parsedLimit = Number.parseInt(req.query.limit, 10);
+    const limit = Number.isInteger(parsedLimit) ? Math.min(100, Math.max(1, parsedLimit)) : 30;
+    const snapshot = await db.collection("adminSettings")
+      .doc("apiProviderLogs_" + categoryId)
+      .collection("entries")
+      .orderBy("createdAt", "desc")
+      .limit(limit)
+      .get();
+    const logs = snapshot.docs.map(doc => {
+      const item = doc.data();
+      return {
+        id: doc.id,
+        providerId: safeText(item.providerId, 64),
+        providerName: safeText(item.providerName, 80),
+        result: item.result === "success" ? "success" : "error",
+        code: safeText(item.code, 40),
+        message: safeText(item.message, 240),
+        status: Number(item.status || 0) || null,
+        durationMs: Number(item.durationMs || 0),
+        createdAt: item.createdAt?.toDate?.().toISOString?.() || null
+      };
+    });
+    res.set("Cache-Control", "no-store");
+    return res.json({ ok: true, categoryId, logs });
+  } catch (error) {
+    console.error("Admin universal API provider logs read:", error.message);
+    return sendError(res, 500, "API Provider Error Logs লোড করা যায়নি।");
+  }
+});
+
 // OWNER AI PROVIDERS: API KEYS ARE ENCRYPTED AT REST AND NEVER RETURNED.
 function publicAIProvider(provider) {
   return {
