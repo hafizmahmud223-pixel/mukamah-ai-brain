@@ -7,21 +7,21 @@ export const API_ADAPTERS = Object.freeze({
     name: "OpenAI-compatible REST",
     status: "connectivity-only",
     probe: "GET /models",
-    note: "Models endpoint connectivity is checked. Image Understanding execution is available through the Vision route when the selected model supports image input."
+    note: "Models endpoint connectivity is checked. Capability-specific execution is implemented for supported categories; model features must match the selected capability."
   }),
   "gemini-native": Object.freeze({
     id: "gemini-native",
     name: "Google Gemini Native",
     status: "connectivity-only",
     probe: "GET /v1beta/models",
-    note: "Native Gemini Models endpoint connectivity is checked; capability execution is not enabled yet."
+    note: "Native Gemini Models endpoint connectivity is checked. Capability-specific execution is implemented for supported categories; model and tool support are required."
   }),
   "anthropic-messages": Object.freeze({
     id: "anthropic-messages",
     name: "Anthropic Messages",
     status: "connectivity-only",
     probe: "GET /v1/models",
-    note: "Anthropic Models endpoint connectivity is checked; Messages execution is not enabled yet."
+    note: "Anthropic Models endpoint connectivity is checked. Messages execution is implemented for Image Understanding, PDF Document and Translation categories."
   }),
   "vertex-ai-service-account": Object.freeze({
     id: "vertex-ai-service-account",

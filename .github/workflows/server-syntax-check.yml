@@ -21,6 +21,8 @@ jobs:
           node-version: 22
       - name: Validate server and adapter syntax
         run: node --check server.js && node --check api-adapters.js
+      - name: Run adapter registry tests
+        run: npm test
       - name: Validate inline frontend JavaScript
         run: |
           python3 - <<'PY'
