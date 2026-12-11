@@ -71,6 +71,15 @@ export function getCategoryAdapterCatalog(categoryId) {
 export function getAPIAdapterCatalog() {
   return Object.entries(CATEGORY_ADAPTERS).map(([categoryId, adapterIds]) => ({
     categoryId,
-    adapters: adapterIds.map(id => ({ ...API_ADAPTERS[id] }))
+    adapters: adapterIds.map(id => {
+      const adapter = { ...API_ADAPTERS[id] };
+      if (id === "openai-compatible" && ["image-understanding", "image-generation"].includes(categoryId)) {
+        adapter.status = "available";
+        adapter.note = categoryId === "image-understanding"
+          ? "Image Understanding execution is available through the Vision route when the selected model supports image input."
+          : "Image Generation execution is available through the image generation route when the selected model supports image output.";
+      }
+      return adapter;
+    })
   }));
 }
