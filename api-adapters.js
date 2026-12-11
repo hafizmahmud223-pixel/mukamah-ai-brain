@@ -30,6 +30,13 @@ export const API_ADAPTERS = Object.freeze({
     probe: "Google OAuth service-account token exchange",
     note: "Paste service-account JSON in the API key field; supports Vertex Gemini Omni video and Lyria music generation."
   }),
+  "piston-sandbox": Object.freeze({
+    id: "piston-sandbox",
+    name: "Piston Isolated Code Sandbox",
+    status: "connectivity-only",
+    probe: "GET /runtimes",
+    note: "Runs source code in isolated execution containers; configure an authorized Piston endpoint and token."
+  }),
   "custom-rest": Object.freeze({
     id: "custom-rest",
     name: "Custom REST",
@@ -56,7 +63,7 @@ const CATEGORY_ADAPTERS = Object.freeze({
   "music-generation": ["vertex-ai-service-account", "custom-rest"],
   "embeddings-vector": ["openai-compatible", "custom-rest"],
   "moderation": ["openai-compatible", "custom-rest"],
-  "code-execution": ["custom-rest"]
+  "code-execution": ["piston-sandbox", "custom-rest"]
 });
 
 function setCapabilityStatus(categoryId, id, adapter) {
@@ -66,9 +73,10 @@ function setCapabilityStatus(categoryId, id, adapter) {
     && ["image-understanding", "video-understanding", "web-search", "web-browsing", "pdf-document", "audio-understanding", "translation", "ocr"].includes(categoryId);
   const anthropicReady = id === "anthropic-messages"
     && ["image-understanding", "pdf-document", "translation"].includes(categoryId);
+  const pistonReady = id === "piston-sandbox" && categoryId === "code-execution";
   const vertexReady = id === "vertex-ai-service-account"
     && ["video-generation", "music-generation"].includes(categoryId);
-  if (!openAIReady && !geminiReady && !anthropicReady && !vertexReady) return adapter;
+  if (!openAIReady && !geminiReady && !anthropicReady && !vertexReady && !pistonReady) return adapter;
   adapter.status = "available";
   const notes = {
     "image-understanding": "Image analysis endpoint available through OpenAI-compatible, Gemini native and Anthropic Messages protocols; selected model must support image input.",
@@ -86,6 +94,7 @@ function setCapabilityStatus(categoryId, id, adapter) {
     "translation": "Translation endpoint available through OpenAI-compatible, Gemini native and Anthropic Messages protocols.",
     "embeddings-vector": "Embedding endpoint available; selected model must support embeddings.",
     "moderation": "Moderation endpoint available; selected model/provider must expose the Moderations API.",
+    "code-execution": "Piston isolated execution endpoint available; an authorized Piston service and runtime are required.",
     "ocr": "OCR extraction endpoint available; selected model must support image input."
   };
   adapter.note = notes[categoryId];
