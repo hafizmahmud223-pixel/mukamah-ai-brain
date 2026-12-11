@@ -1316,7 +1316,14 @@ async function probeUniversalAPIProvider(provider, apiKey) {
       return { message: "Models endpoint সফলভাবে উত্তর দিয়েছে।" };
     }
     const base = new URL(provider.baseURL);
-    if (provider.protocol === "gemini-native") {
+    if (provider.protocol === "anthropic-messages") {
+    const content = [
+      { type: "text", text: prompt },
+      { type: "image", source: { type: "base64", media_type: mimeType, data: imageData.split(",")[1] } }
+    ];
+    return await runAnthropicMessage(provider, content, 1200);
+  }
+  if (provider.protocol === "gemini-native") {
       if (!base.pathname.replace(/\/$/, "").endsWith("/v1beta")) {
         base.pathname = base.pathname.replace(/\/$/, "") + "/v1beta";
       }
@@ -1398,6 +1405,39 @@ async function runGeminiGenerate(provider, contents, tools = undefined) {
     clearTimeout(timeout);
   }
 }
+async function getEnabledAnthropicProviders(categoryId) {
+  const snap = await db.collection("adminSettings").doc("apiProviders_" + categoryId).get();
+  const config = snap.exists ? snap.data() : {};
+  const providers = Array.isArray(config?.providers) ? config.providers : [];
+  const enabled = providers.filter(p => p?.enabled === true && p?.protocol === "anthropic-messages"
+    && p?.encryptedApiKey && p?.baseURL && p?.model);
+  const primaryId = safeText(config?.primaryProviderId, 64);
+  enabled.sort((a, b) => a.id === primaryId ? -1 : b.id === primaryId ? 1
+    : (Number(a.priority) || 0) - (Number(b.priority) || 0));
+  return enabled;
+}
+async function runAnthropicMessage(provider, content, maxTokens = 3000) {
+  const apiKey = decryptProviderApiKey(provider.encryptedApiKey);
+  const base = safeText(provider.baseURL, 500).replace(/\/$/, "");
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 45000);
+  try {
+    const response = await fetch(base + "/v1/messages", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-api-key": apiKey,
+        "anthropic-version": "2023-06-01"
+      },
+      signal: controller.signal,
+      body: JSON.stringify({ model: provider.model, max_tokens: maxTokens, messages: [{ role: "user", content }] })
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) { const error = new Error("Anthropic Messages request failed"); error.status = response.status; throw error; }
+    return safeText(payload?.content?.filter(item => item.type === "text").map(item => item.text).join("\n"), 24000);
+  } finally { clearTimeout(timeout); }
+}
+
 async function getEnabledGeminiProviders(categoryId) {
   const snap = await db.collection("adminSettings").doc("apiProviders_" + categoryId).get();
   const config = snap.exists ? snap.data() : {};
@@ -1415,7 +1455,7 @@ async function getEnabledVisionProviders(categoryId) {
   const config = snap.exists ? snap.data() : {};
   const providers = Array.isArray(config?.providers) ? config.providers : [];
   const enabled = providers.filter(p => p?.enabled === true
-    && ["openai-compatible", "gemini-native"].includes(p?.protocol)
+    && ["openai-compatible", "gemini-native", "anthropic-messages"].includes(p?.protocol)
     && p?.encryptedApiKey && p?.baseURL && p?.model);
   const primaryId = safeText(config?.primaryProviderId, 64);
   enabled.sort((a, b) => a.id === primaryId ? -1 : b.id === primaryId ? 1
@@ -1746,9 +1786,9 @@ app.post("/api/gemini/:categoryId/execute", requireUser, async (req, res) => {
   const mimeRules = {
     "pdf-document": ["application/pdf", "text/plain"],
     "video-understanding": ["video/mp4", "video/webm", "video/quicktime"],
-    "audio-understanding": ["audio/mpeg", "audio/mp3", "audio/wav", "audio/x-wav", "audio/mp4", "audio/m4a", "audio/webm", "audio/ogg", "audio/flac"]
+    "audio-understanding": ["audio/mpeg", "audio/mp3", "audio/wav", "audio/x-wav", "audio/mp4", "audio/m4a", "audio/webm", "audio/ogg", "audio/flac"],\n    "ocr": ["image/png", "image/jpeg", "image/webp"]
   };
-  if (!["pdf-document", "video-understanding", "audio-understanding", "translation"].includes(categoryId)) {
+  if (!["pdf-document", "video-understanding", "audio-understanding", "translation", "ocr"].includes(categoryId)) {
     return sendError(res, 404, "এই Gemini Category-র Execution Adapter চালু নয়।");
   }
   if (!firebaseReady) return sendError(res, 503, "Gemini Capability database প্রস্তুত নয়।");
@@ -1767,7 +1807,7 @@ app.post("/api/gemini/:categoryId/execute", requireUser, async (req, res) => {
     const prompt = safeText(req.body?.prompt, 2000) || ({
       "pdf-document": "এই ডকুমেন্টটি বিশ্লেষণ করে মূল বিষয়, গুরুত্বপূর্ণ তথ্য ও সারাংশ দাও।",
       "video-understanding": "এই ভিডিওর বিষয়বস্তু, দৃশ্য ও গুরুত্বপূর্ণ ঘটনাগুলো সংক্ষেপে বর্ণনা করো।",
-      "audio-understanding": "এই অডিও বিশ্লেষণ করে কথাবার্তা, শব্দ ও গুরুত্বপূর্ণ তথ্য বর্ণনা করো।",
+      "audio-understanding": "এই অডিও বিশ্লেষণ করে কথাবার্তা, শব্দ ও গুরুত্বপূর্ণ তথ্য বর্ণনা করো।",\n      "ocr": "ছবির সব দৃশ্যমান লেখা হুবহু শনাক্ত করে সাজানোভাবে দাও। অনুমান করে কোনো লেখা যোগ করবে না.",
       translation: "Translate the text into " + target + ". Preserve meaning and formatting; return only the translation."
     })[categoryId];
     const parts = [{ text: categoryId === "translation" ? prompt + "\n\n" + textInput : prompt }];
