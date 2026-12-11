@@ -53,12 +53,13 @@ const CATEGORY_ADAPTERS = Object.freeze({
 });
 
 function setCapabilityStatus(categoryId, id, adapter) {
-  if (id !== "openai-compatible") return adapter;
-  const supported = ["image-understanding", "image-generation", "speech-to-text", "text-to-speech", "translation", "embeddings-vector", "moderation"];
-  if (!supported.includes(categoryId)) return adapter;
+  const openAIReady = id === "openai-compatible"
+    && ["image-understanding", "image-generation", "speech-to-text", "text-to-speech", "translation", "embeddings-vector", "moderation", "ocr"].includes(categoryId);
+  const geminiVisionReady = id === "gemini-native" && categoryId === "image-understanding";
+  if (!openAIReady && !geminiVisionReady) return adapter;
   adapter.status = "available";
   const notes = {
-    "image-understanding": "Image analysis endpoint available; selected model must support image input.",
+    "image-understanding": "Image analysis endpoint available through OpenAI-compatible and Gemini native Vision protocols; selected model must support image input.",
     "image-generation": "Image generation endpoint available; selected model must support image output.",
     "speech-to-text": "Audio transcription endpoint available; selected model must support audio transcription.",
     "text-to-speech": "Speech generation endpoint available; selected model must support audio output.",
