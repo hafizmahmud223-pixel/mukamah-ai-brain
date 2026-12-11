@@ -1399,7 +1399,7 @@ async function writeUniversalAPIProviderLog(categoryId, entry) {
 // Shared OpenAI-compatible capability helpers.
 async function runGeminiGenerate(provider, contents, tools = undefined) {
   const apiKey = decryptProviderApiKey(provider.encryptedApiKey);
-  const base = safeText(provider.baseURL, 500).replace(/\/$/, "");
+  const base = versionedProviderBaseURL(provider.baseURL, "v1beta");
   const model = safeText(provider.model, 120).replace(/^models\//, "");
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 60000);
@@ -1499,13 +1499,22 @@ async function getEnabledAnthropicProviders(categoryId) {
     : (Number(a.priority) || 0) - (Number(b.priority) || 0));
   return enabled;
 }
+function versionedProviderBaseURL(value, version) {
+  const url = new URL(safeText(value, 500));
+  const segments = url.pathname.split("/").filter(Boolean);
+  if (segments[segments.length - 1] !== version) {
+    url.pathname = url.pathname.replace(/\\/+$/, "") + "/" + version;
+  }
+  return url.toString().replace(/\\/$/, "");
+}
+
 async function runAnthropicMessage(provider, content, maxTokens = 3000) {
   const apiKey = decryptProviderApiKey(provider.encryptedApiKey);
-  const base = safeText(provider.baseURL, 500).replace(/\/$/, "");
+  const base = versionedProviderBaseURL(provider.baseURL, "v1");
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 45000);
   try {
-    const response = await fetch(base + "/v1/messages", {
+    const response = await fetch(base + "/messages", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -1571,7 +1580,7 @@ async function runVisionProvider(provider, imageData, mimeType, prompt) {
     return safeText(completion?.choices?.[0]?.message?.content, 12000);
   }
   if (provider.protocol === "gemini-native") {
-    const base = safeText(provider.baseURL, 500).replace(/\/$/, "");
+    const base = versionedProviderBaseURL(provider.baseURL, "v1beta");
     const model = safeText(provider.model, 120).replace(/^models\//, "");
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 30000);
