@@ -12,6 +12,7 @@ import { videoOperationDocId, isValidVeoOperationName, normalizeGcsPrefix, isGcs
 import { parseVideoUnderstandingData, extractGeminiVideoUnderstandingText, buildGeminiVideoModelMetadataURL } from "./video-understanding-adapter.js";
 import { parseAudioTranscriptionData, extractTranscriptionText, readSpeechOutputBytes } from "./audio-adapter.js";
 import { buildRealtimeClientSecretRequest, buildRealtimeClientSecretURL, extractRealtimeClientSecret } from "./realtime-voice-adapter.js";
+import { parsePdfDocumentData as parsePdfDocumentDataStrict, validatePdfText } from "./pdf-document-adapter.js";
 
 dotenv.config();
 
@@ -1697,6 +1698,10 @@ function validBase64Payload(value, maxBytes = 8 * 1024 * 1024) {
     || buffer.toString("base64").replace(/=+$/, "") !== match[2].replace(/=+$/, "")) return null;
   return { mimeType: match[1].toLowerCase(), buffer };
 }
+function parsePdfDocumentData(value, maxBytes = 1024 * 1024) {
+  return parsePdfDocumentDataStrict(value, maxBytes);
+}
+
 async function logCapability(categoryId, provider, result, code, message, durationMs, uid, status = null) {
   try {
     await writeUniversalAPIProviderLog(categoryId, {
@@ -2339,12 +2344,12 @@ app.post("/api/anthropic/:categoryId/execute", requireUser, requireEnabledAPICat
   if (!firebaseReady) return sendError(res, 503, "Anthropic Capability database প্রস্তুত নয়।");
   try {
     const textInput = safeText(req.body?.text, 10000);
-    const file = req.body?.fileData ? validBase64Payload(req.body.fileData, 1024 * 1024) : null;
+    const file = categoryId === "pdf-document" ? parsePdfDocumentData(req.body?.fileData, 1024 * 1024) : req.body?.fileData ? validBase64Payload(req.body.fileData, 1024 * 1024) : null;
     if (categoryId === "translation" && !textInput) return sendError(res, 400, "অনুবাদের জন্য Text দিতে হবে।");
     if (categoryId === "image-understanding" && (!file || !["image/jpeg", "image/png", "image/gif", "image/webp"].includes(file.mimeType))) {
       return sendError(res, 400, "JPEG, PNG, GIF অথবা WEBP ছবির Data URL দিতে হবে (সর্বোচ্চ ১ MB)।");
     }
-    if (categoryId === "pdf-document" && (!file || file.mimeType !== "application/pdf")) {
+    if (categoryId === "pdf-document" && !file) {
       return sendError(res, 400, "PDF Document-এর সঠিক Data URL দিতে হবে (সর্বোচ্চ ১ MB)।");
     }
     const quota = await reserveMessage(req.user.uid, req.isAnonymous);
@@ -2404,14 +2409,19 @@ app.post("/api/gemini/:categoryId/execute", requireUser, requireEnabledAPICatego
   }
   if (!firebaseReady) return sendError(res, 503, "Gemini Capability database প্রস্তুত নয়।");
   try {
-    const textInput = safeText(req.body?.text, 10000);
+    const textInput = validatePdfText(req.body?.text, 10000);
     const rawFile = req.body?.fileData;
     const file = categoryId === "video-understanding"
       ? parseVideoUnderstandingData(rawFile, 1024 * 1024)
-      : rawFile ? validBase64Payload(rawFile, 1024 * 1024) : null;
+      : categoryId === "pdf-document" && rawFile?.startsWith?.("data:application/pdf;base64,")
+        ? parsePdfDocumentData(rawFile, 1024 * 1024)
+        : rawFile ? validBase64Payload(rawFile, 1024 * 1024) : null;
     if (categoryId === "translation" && !textInput) return sendError(res, 400, "অনুবাদের জন্য Text দিতে হবে।");
     if (categoryId === "video-understanding" && !file) {
       return sendError(res, 400, "সঠিক MP4, WebM অথবা QuickTime ভিডিও Data URL দিতে হবে (সর্বোচ্চ ১ MB)।");
+    }
+    if (categoryId === "pdf-document" && rawFile?.startsWith?.("data:application/pdf;base64,") && !file) {
+      return sendError(res, 400, "PDF-এর ফাইল Signature সঠিক নয় অথবা ফাইলটি ১ MB সীমা অতিক্রম করেছে।");
     }
     if (categoryId !== "translation" && categoryId !== "video-understanding"
       && (!file || !mimeRules[categoryId].includes(file.mimeType))) {

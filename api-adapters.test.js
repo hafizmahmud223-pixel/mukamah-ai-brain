@@ -8,6 +8,7 @@ import { videoOperationDocId, isValidVeoOperationName, normalizeGcsPrefix, isGcs
 import { parseVideoUnderstandingData, extractGeminiVideoUnderstandingText, buildGeminiVideoModelMetadataURL } from "./video-understanding-adapter.js";
 import { parseAudioTranscriptionData, extractTranscriptionText, readSpeechOutputBytes } from "./audio-adapter.js";
 import { buildRealtimeClientSecretRequest, buildRealtimeClientSecretURL, extractRealtimeClientSecret } from "./realtime-voice-adapter.js";
+import { parsePdfDocumentData, validatePdfText } from "./pdf-document-adapter.js";
 const categories=["image-generation","image-understanding","video-generation","video-understanding","web-search","web-browsing","speech-to-text","text-to-speech","realtime-voice","pdf-document","ocr","translation","audio-understanding","music-generation","embeddings-vector","moderation","code-execution"];
 test("registry exposes all 17 non-chat capability categories",()=>assert.deepEqual(getAPIAdapterCatalog().map(x=>x.categoryId),categories));
 test("implemented adapters are available for supported category pairs",()=>{
@@ -213,4 +214,23 @@ test("Realtime Voice adapter validates ephemeral secret and bounded expiry",()=>
   {value:"ek_test_0123456789abcdef",expires_at:"tomorrow"},
   {value:"ek_test_0123456789abcdef<script>",expires_at:now+60}
  ]) assert.throws(()=>extractRealtimeClientSecret(payload,now));
+});
+
+
+test("PDF Document adapter validates PDF data URL, signature, EOF and size",()=>{
+ const valid=Buffer.from("%PDF-1.7\\n1 0 obj\\n<< /Type /Catalog >>\\nendobj\\n%%EOF","ascii").toString("base64");
+ const parsed=parsePdfDocumentData("data:application/pdf;base64,"+valid,1024);
+ assert.equal(parsed.mimeType,"application/pdf");
+ assert.equal(parsed.sizeBytes,Buffer.from(valid,"base64").length);
+ assert.equal(parsePdfDocumentData("data:application/pdf;base64,"+Buffer.from("not a pdf").toString("base64")),null);
+ assert.equal(parsePdfDocumentData("data:text/plain;base64,"+valid),null);
+ assert.equal(parsePdfDocumentData("data:application/pdf;base64,"+valid,8),null);
+ assert.equal(parsePdfDocumentData("not-a-data-url"),null);
+});
+
+test("PDF Document adapter safely bounds accompanying questions",()=>{
+ assert.equal(validatePdfText("  Explain this PDF  "),"Explain this PDF");
+ assert.equal(validatePdfText("a\\u0000b"),"ab");
+ assert.equal(validatePdfText("x".repeat(30),10).length,10);
+ assert.equal(validatePdfText(null),"");
 });
