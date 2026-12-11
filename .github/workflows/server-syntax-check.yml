@@ -20,4 +20,4 @@ jobs:
         with:
           node-version: 22
       - name: Validate server.js syntax
-        run: node --check server.js
+        run: node --check server.js && node --check api-adapters.js
