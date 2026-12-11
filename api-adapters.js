@@ -12,16 +12,16 @@ export const API_ADAPTERS = Object.freeze({
   "gemini-native": Object.freeze({
     id: "gemini-native",
     name: "Google Gemini Native",
-    status: "planned",
-    probe: null,
-    note: "Native Gemini request and response mapping is not enabled yet."
+    status: "connectivity-only",
+    probe: "GET /v1beta/models",
+    note: "Native Gemini Models endpoint connectivity is checked; capability execution is not enabled yet."
   }),
   "anthropic-messages": Object.freeze({
     id: "anthropic-messages",
     name: "Anthropic Messages",
-    status: "planned",
-    probe: null,
-    note: "Anthropic Messages request and response mapping is not enabled yet."
+    status: "connectivity-only",
+    probe: "GET /v1/models",
+    note: "Anthropic Models endpoint connectivity is checked; Messages execution is not enabled yet."
   }),
   "custom-rest": Object.freeze({
     id: "custom-rest",
