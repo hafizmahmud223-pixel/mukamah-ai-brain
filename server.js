@@ -1126,9 +1126,11 @@ function publicUniversalAPIProvider(provider, index, categoryId = "") {
     priority: Number.isInteger(provider.priority) ? provider.priority : index,
     hasApiKey: Boolean(provider.encryptedApiKey),
     connectionTestSupported: ["openai-compatible", "gemini-native", "anthropic-messages"].includes(provider.protocol),
-    executionStatus: adapter?.status === "connectivity-only"
-      ? "not-executable"
-      : adapter?.status || "unsupported"
+    executionStatus: categoryId === "image-understanding" && provider.protocol === "openai-compatible"
+      ? "available"
+      : adapter?.status === "connectivity-only"
+        ? "not-executable"
+        : adapter?.status || "unsupported"
   };
 }
 
@@ -1360,6 +1362,124 @@ async function writeUniversalAPIProviderLog(categoryId, entry) {
       createdAt: admin.firestore.FieldValue.serverTimestamp()
     });
 }
+
+// IMAGE UNDERSTANDING: OpenAI-compatible vision providers only.
+app.post("/api/vision/analyze", requireUser, async (req, res) => {
+  const startedAt = Date.now();
+  if (!firebaseReady) return sendError(res, 503, "Vision API database প্রস্তুত নয়।");
+  try {
+    const imageData = typeof req.body?.imageData === "string" ? req.body.imageData : "";
+    const prompt = safeText(req.body?.prompt, 2000) || "ছবিটিতে কী দেখা যাচ্ছে? বিস্তারিতভাবে বর্ণনা করো।";
+    const match = imageData.match(/^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/]+={0,2})$/i);
+    if (!match) return sendError(res, 400, "PNG, JPEG অথবা WEBP ছবির সঠিক Base64 Data URL দিতে হবে।");
+    const imageBytes = Buffer.from(match[2], "base64");
+    if (!imageBytes.length || imageBytes.length > 1024 * 1024
+      || imageBytes.toString("base64").replace(/=+$/, "") !== match[2].replace(/=+$/, "")) {
+      return sendError(res, 400, "ছবির Base64 ডেটা সঠিক নয় অথবা ছবিটি ১ MB-এর বেশি।");
+    }
+
+    const quota = await reserveMessage(req.user.uid, req.isAnonymous);
+    if (!quota.allowed) {
+      return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
+    }
+
+    const configSnap = await db.collection("adminSettings").doc("apiProviders_image-understanding").get();
+    const config = configSnap.exists ? configSnap.data() : {};
+    const configured = Array.isArray(config?.providers) ? config.providers : [];
+    const enabled = configured.filter(provider =>
+      provider?.enabled === true
+      && provider?.protocol === "openai-compatible"
+      && provider?.encryptedApiKey
+      && provider?.baseURL
+      && provider?.model
+    );
+    const primaryId = safeText(config?.primaryProviderId, 64);
+    enabled.sort((a, b) => {
+      if (a.id === primaryId) return -1;
+      if (b.id === primaryId) return 1;
+      return (Number(a.priority) || 0) - (Number(b.priority) || 0);
+    });
+    if (!enabled.length) {
+      return sendError(res, 503, "Image Understanding-এর জন্য OpenAI-compatible Vision Provider চালু ও সংরক্ষণ করা হয়নি।");
+    }
+
+    let lastError = null;
+    for (const provider of enabled) {
+      const providerStartedAt = Date.now();
+      try {
+        const apiKey = decryptProviderApiKey(provider.encryptedApiKey);
+        const client = new OpenAI({
+          apiKey,
+          baseURL: provider.baseURL,
+          timeout: 30000,
+          maxRetries: 0
+        });
+        const completion = await client.chat.completions.create({
+          model: provider.model,
+          messages: [{
+            role: "user",
+            content: [
+              { type: "text", text: prompt },
+              { type: "image_url", image_url: { url: imageData } }
+            ]
+          }],
+          max_tokens: 1200
+        });
+        const answer = safeText(completion?.choices?.[0]?.message?.content, 12000);
+        if (!answer) throw new Error("Vision provider returned an empty answer");
+        try {
+          await writeUniversalAPIProviderLog("image-understanding", {
+            providerId: provider.id,
+            providerName: safeText(provider.name, 80),
+            result: "success",
+            code: "VISION_ANALYSIS_OK",
+            message: "Image analysis completed.",
+            durationMs: Date.now() - providerStartedAt,
+            testedBy: req.user.uid
+          });
+        } catch (logError) {
+          console.error("Vision provider success log failed:", logError.message);
+        }
+        res.set("Cache-Control", "no-store");
+        return res.json({
+          ok: true,
+          answer,
+          provider: safeText(provider.name, 80),
+          quota,
+          durationMs: Date.now() - startedAt
+        });
+      } catch (error) {
+        lastError = error;
+        const safeError = safeProviderTestError(error);
+        try {
+          await writeUniversalAPIProviderLog("image-understanding", {
+            providerId: provider.id,
+            providerName: safeText(provider.name, 80),
+            result: "error",
+            code: safeError.code,
+            message: safeError.message,
+            status: Number(error?.status || error?.response?.status || 0) || null,
+            durationMs: Date.now() - providerStartedAt,
+            testedBy: req.user.uid
+          });
+        } catch (logError) {
+          console.error("Vision provider error log failed:", logError.message);
+        }
+      }
+    }
+    const safeError = safeProviderTestError(lastError || new Error("No Vision provider responded"));
+    console.error("Vision analysis failed for all configured providers:", safeError.code);
+    return res.status(502).json({
+      ok: false,
+      code: safeError.code,
+      error: "ছবিটি বিশ্লেষণ করা যায়নি। Provider Settings ও API Model যাচাই করে আবার চেষ্টা করো।",
+      durationMs: Date.now() - startedAt
+    });
+  } catch (error) {
+    console.error("Vision analysis request failed:", error.message);
+    return sendError(res, 500, "ছবিটি বিশ্লেষণ করা যায়নি। কিছুক্ষণ পর আবার চেষ্টা করো।");
+  }
+});
 
 app.post("/api/admin/api-providers/test", requireUser, requireOwner, async (req, res) => {
   const startedAt = Date.now();
