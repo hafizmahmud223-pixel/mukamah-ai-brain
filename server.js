@@ -1,7 +1,7 @@
 import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
-import OpenAI from "openai";
+import OpenAI, { toFile } from "openai";
 import admin from "firebase-admin";
 import crypto from "node:crypto";
 import { getAPIAdapterCatalog, getCategoryAdapterCatalog } from "./api-adapters.js";
@@ -1126,7 +1126,7 @@ function publicUniversalAPIProvider(provider, index, categoryId = "") {
     priority: Number.isInteger(provider.priority) ? provider.priority : index,
     hasApiKey: Boolean(provider.encryptedApiKey),
     connectionTestSupported: ["openai-compatible", "gemini-native", "anthropic-messages"].includes(provider.protocol),
-    executionStatus: ["image-understanding", "image-generation"].includes(categoryId)
+    executionStatus: ["image-understanding", "image-generation", "speech-to-text", "text-to-speech", "translation", "embeddings-vector", "moderation"].includes(categoryId)
       && provider.protocol === "openai-compatible"
       ? "available"
       : adapter?.status === "connectivity-only"
@@ -1364,6 +1364,38 @@ async function writeUniversalAPIProviderLog(categoryId, entry) {
     });
 }
 
+// Shared OpenAI-compatible capability helpers.
+async function getEnabledOpenAIProviders(categoryId) {
+  const snap = await db.collection("adminSettings").doc("apiProviders_" + categoryId).get();
+  const config = snap.exists ? snap.data() : {};
+  const providers = Array.isArray(config?.providers) ? config.providers : [];
+  const enabled = providers.filter(p => p?.enabled === true
+    && p?.protocol === "openai-compatible" && p?.encryptedApiKey && p?.baseURL && p?.model);
+  const primaryId = safeText(config?.primaryProviderId, 64);
+  enabled.sort((a, b) => a.id === primaryId ? -1 : b.id === primaryId ? 1
+    : (Number(a.priority) || 0) - (Number(b.priority) || 0));
+  return enabled;
+}
+function validBase64Payload(value, maxBytes = 8 * 1024 * 1024) {
+  if (typeof value !== "string") return null;
+  const match = value.match(/^data:([\w.+-]+\/[\w.+-]+);base64,([A-Za-z0-9+/]+={0,2})$/);
+  if (!match) return null;
+  const buffer = Buffer.from(match[2], "base64");
+  if (!buffer.length || buffer.length > maxBytes
+    || buffer.toString("base64").replace(/=+$/, "") !== match[2].replace(/=+$/, "")) return null;
+  return { mimeType: match[1].toLowerCase(), buffer };
+}
+async function logCapability(categoryId, provider, result, code, message, durationMs, uid, status = null) {
+  try {
+    await writeUniversalAPIProviderLog(categoryId, {
+      providerId: provider.id, providerName: safeText(provider.name, 80),
+      result, code, message, durationMs, testedBy: uid, status
+    });
+  } catch (error) {
+    console.error("Capability log write failed:", categoryId, error.message);
+  }
+}
+
 // IMAGE GENERATION: OpenAI-compatible image generation providers.
 app.post("/api/images/generate", requireUser, async (req, res) => {
   const startedAt = Date.now();
@@ -1472,6 +1504,147 @@ app.post("/api/images/generate", requireUser, async (req, res) => {
   } catch (error) {
     console.error("Image generation request failed:", error.message);
     return sendError(res, 500, "ছবি তৈরি করা যায়নি। কিছুক্ষণ পর আবার চেষ্টা করো।");
+  }
+});
+
+// SPEECH-TO-TEXT: OpenAI-compatible transcription providers.
+app.post("/api/audio/transcribe", requireUser, async (req, res) => {
+  const startedAt = Date.now();
+  if (!firebaseReady) return sendError(res, 503, "Speech-to-Text database প্রস্তুত নয়।");
+  try {
+    const audio = validBase64Payload(req.body?.audioData, 8 * 1024 * 1024);
+    const allowed = new Set(["audio/mpeg", "audio/mp3", "audio/wav", "audio/x-wav", "audio/mp4", "audio/m4a", "audio/webm", "audio/ogg", "audio/flac"]);
+    if (!audio || !allowed.has(audio.mimeType)) return sendError(res, 400, "সমর্থিত audio Data URL দিতে হবে (MP3, WAV, M4A, WEBM, OGG বা FLAC; সর্বোচ্চ ৮ MB)।");
+    const quota = await reserveMessage(req.user.uid, req.isAnonymous);
+    if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
+    const providers = await getEnabledOpenAIProviders("speech-to-text");
+    if (!providers.length) return sendError(res, 503, "Speech-to-Text-এর OpenAI-compatible Provider চালু নেই।");
+    let lastError;
+    for (const provider of providers) {
+      const t = Date.now();
+      try {
+        const client = new OpenAI({ apiKey: decryptProviderApiKey(provider.encryptedApiKey), baseURL: provider.baseURL, timeout: 60000, maxRetries: 0 });
+        const ext = audio.mimeType.includes("mpeg") || audio.mimeType.includes("mp3") ? "mp3"
+          : audio.mimeType.includes("wav") ? "wav" : audio.mimeType.includes("mp4") || audio.mimeType.includes("m4a") ? "m4a"
+          : audio.mimeType.includes("webm") ? "webm" : audio.mimeType.includes("ogg") ? "ogg" : "flac";
+        const file = await toFile(audio.buffer, "audio." + ext, { type: audio.mimeType });
+        const result = await client.audio.transcriptions.create({ file, model: provider.model, ...(safeText(req.body?.language, 12) ? { language: safeText(req.body.language, 12) } : {}) });
+        const transcript = safeText(result?.text, 20000);
+        if (!transcript) throw new Error("Empty transcription result");
+        await logCapability("speech-to-text", provider, "success", "TRANSCRIPTION_OK", "Audio transcribed.", Date.now() - t, req.user.uid);
+        res.set("Cache-Control", "no-store");
+        return res.json({ ok: true, text: transcript, provider: safeText(provider.name, 80), quota, durationMs: Date.now() - startedAt });
+      } catch (error) {
+        lastError = error;
+        const safe = safeProviderTestError(error);
+        await logCapability("speech-to-text", provider, "error", safe.code, safe.message, Date.now() - t, req.user.uid, Number(error?.status || 0) || null);
+      }
+    }
+    const safe = safeProviderTestError(lastError || new Error("No transcription provider"));
+    return res.status(502).json({ ok: false, code: safe.code, error: "অডিও থেকে লেখা তৈরি করা যায়নি। Provider Model ও API permissions যাচাই করো।" });
+  } catch (error) {
+    console.error("Speech-to-Text failed:", error.message);
+    return sendError(res, 500, "অডিও থেকে লেখা তৈরি করা যায়নি।");
+  }
+});
+
+// TEXT-TO-SPEECH: returns generated audio as a data URL.
+app.post("/api/audio/speak", requireUser, async (req, res) => {
+  const startedAt = Date.now();
+  if (!firebaseReady) return sendError(res, 503, "Text-to-Speech database প্রস্তুত নয়।");
+  try {
+    const input = safeText(req.body?.text, 4000);
+    if (!input) return sendError(res, 400, "কণ্ঠে রূপান্তরের জন্য Text দিতে হবে।");
+    const quota = await reserveMessage(req.user.uid, req.isAnonymous);
+    if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
+    const providers = await getEnabledOpenAIProviders("text-to-speech");
+    if (!providers.length) return sendError(res, 503, "Text-to-Speech-এর OpenAI-compatible Provider চালু নেই।");
+    let lastError;
+    for (const provider of providers) {
+      const t = Date.now();
+      try {
+        const client = new OpenAI({ apiKey: decryptProviderApiKey(provider.encryptedApiKey), baseURL: provider.baseURL, timeout: 60000, maxRetries: 0 });
+        const speech = await client.audio.speech.create({
+          model: provider.model, voice: safeText(req.body?.voice, 40) || "alloy",
+          input, response_format: ["mp3", "wav", "opus", "aac", "flac"].includes(req.body?.format) ? req.body.format : "mp3"
+        });
+        const bytes = Buffer.from(await speech.arrayBuffer());
+        if (!bytes.length || bytes.length > 12 * 1024 * 1024) throw new Error("Speech output is empty or too large");
+        const format = ["mp3", "wav", "opus", "aac", "flac"].includes(req.body?.format) ? req.body.format : "mp3";
+        await logCapability("text-to-speech", provider, "success", "SPEECH_OK", "Speech generated.", Date.now() - t, req.user.uid);
+        res.set("Cache-Control", "no-store");
+        return res.json({ ok: true, audioData: "data:audio/" + format + ";base64," + bytes.toString("base64"), format, provider: safeText(provider.name, 80), quota, durationMs: Date.now() - startedAt });
+      } catch (error) {
+        lastError = error;
+        const safe = safeProviderTestError(error);
+        await logCapability("text-to-speech", provider, "error", safe.code, safe.message, Date.now() - t, req.user.uid, Number(error?.status || 0) || null);
+      }
+    }
+    const safe = safeProviderTestError(lastError || new Error("No speech provider"));
+    return res.status(502).json({ ok: false, code: safe.code, error: "কণ্ঠ তৈরি করা যায়নি। Provider Model ও API permissions যাচাই করো।" });
+  } catch (error) {
+    console.error("Text-to-Speech failed:", error.message);
+    return sendError(res, 500, "কণ্ঠ তৈরি করা যায়নি।");
+  }
+});
+
+// TEXT CAPABILITIES: translation, embeddings and moderation.
+app.post("/api/capabilities/:categoryId/execute", requireUser, async (req, res) => {
+  const startedAt = Date.now();
+  const categoryId = safeText(req.params.categoryId, 64);
+  const supported = new Set(["translation", "embeddings-vector", "moderation"]);
+  if (!supported.has(categoryId)) return sendError(res, 404, "এই Category-র Execution Adapter এখনো চালু নয়।");
+  if (!firebaseReady) return sendError(res, 503, "Capability database প্রস্তুত নয়।");
+  try {
+    const input = safeText(req.body?.text, 12000);
+    if (!input) return sendError(res, 400, "Text দিতে হবে।");
+    const quota = await reserveMessage(req.user.uid, req.isAnonymous);
+    if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
+    const providers = await getEnabledOpenAIProviders(categoryId);
+    if (!providers.length) return sendError(res, 503, "এই Category-র OpenAI-compatible Provider চালু নেই।");
+    let lastError;
+    for (const provider of providers) {
+      const t = Date.now();
+      try {
+        const client = new OpenAI({ apiKey: decryptProviderApiKey(provider.encryptedApiKey), baseURL: provider.baseURL, timeout: 45000, maxRetries: 0 });
+        let output;
+        if (categoryId === "translation") {
+          const target = safeText(req.body?.targetLanguage, 40) || "Bengali";
+          const completion = await client.chat.completions.create({
+            model: provider.model,
+            messages: [
+              { role: "system", content: "Translate the user's text into " + target + ". Preserve meaning, tone, names and formatting. Return only the translation." },
+              { role: "user", content: input }
+            ],
+            max_tokens: 3000
+          });
+          output = safeText(completion?.choices?.[0]?.message?.content, 16000);
+        } else if (categoryId === "embeddings-vector") {
+          const result = await client.embeddings.create({ model: provider.model, input });
+          const vector = result?.data?.[0]?.embedding;
+          if (!Array.isArray(vector) || !vector.length || vector.length > 20000) throw new Error("Invalid embedding result");
+          output = { embedding: vector, dimensions: vector.length, model: safeText(result.model, 100) };
+        } else {
+          const result = await client.moderations.create({ model: provider.model, input });
+          const item = result?.results?.[0];
+          if (!item) throw new Error("Invalid moderation result");
+          output = { flagged: item.flagged === true, categories: item.categories || {}, categoryScores: item.category_scores || {} };
+        }
+        if (!output || (typeof output === "string" && !output.trim())) throw new Error("Empty capability response");
+        await logCapability(categoryId, provider, "success", categoryId.toUpperCase().replace(/-/g, "_") + "_OK", "Capability executed.", Date.now() - t, req.user.uid);
+        res.set("Cache-Control", "no-store");
+        return res.json({ ok: true, result: output, provider: safeText(provider.name, 80), quota, durationMs: Date.now() - startedAt });
+      } catch (error) {
+        lastError = error;
+        const safe = safeProviderTestError(error);
+        await logCapability(categoryId, provider, "error", safe.code, safe.message, Date.now() - t, req.user.uid, Number(error?.status || 0) || null);
+      }
+    }
+    const safe = safeProviderTestError(lastError || new Error("No capability provider"));
+    return res.status(502).json({ ok: false, code: safe.code, error: "Capability request সম্পন্ন হয়নি। Provider Model ও API permissions যাচাই করো।" });
+  } catch (error) {
+    console.error("Capability execution failed:", categoryId, error.message);
+    return sendError(res, 500, "Capability request সম্পন্ন করা যায়নি।");
   }
 });
 
