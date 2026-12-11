@@ -1779,6 +1779,66 @@ app.post("/api/capabilities/:categoryId/execute", requireUser, async (req, res) 
   }
 });
 
+// ANTHROPIC MESSAGES: image understanding, PDF document analysis and translation.
+app.post("/api/anthropic/:categoryId/execute", requireUser, async (req, res) => {
+  const startedAt = Date.now();
+  const categoryId = safeText(req.params.categoryId, 64);
+  if (!["image-understanding", "pdf-document", "translation"].includes(categoryId)) {
+    return sendError(res, 404, "এই Anthropic Category-র Execution Adapter চালু নয়।");
+  }
+  if (!firebaseReady) return sendError(res, 503, "Anthropic Capability database প্রস্তুত নয়।");
+  try {
+    const textInput = safeText(req.body?.text, 10000);
+    const file = req.body?.fileData ? validBase64Payload(req.body.fileData, 1024 * 1024) : null;
+    if (categoryId === "translation" && !textInput) return sendError(res, 400, "অনুবাদের জন্য Text দিতে হবে।");
+    if (categoryId === "image-understanding" && (!file || !["image/jpeg", "image/png", "image/gif", "image/webp"].includes(file.mimeType))) {
+      return sendError(res, 400, "JPEG, PNG, GIF অথবা WEBP ছবির Data URL দিতে হবে (সর্বোচ্চ ১ MB)।");
+    }
+    if (categoryId === "pdf-document" && (!file || file.mimeType !== "application/pdf")) {
+      return sendError(res, 400, "PDF Document-এর সঠিক Data URL দিতে হবে (সর্বোচ্চ ১ MB)।");
+    }
+    const quota = await reserveMessage(req.user.uid, req.isAnonymous);
+    if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
+    const providers = await getEnabledAnthropicProviders(categoryId);
+    if (!providers.length) return sendError(res, 503, "এই Category-র Anthropic Messages Provider চালু নেই।");
+    const target = safeText(req.body?.targetLanguage, 40) || "Bengali";
+    const prompt = safeText(req.body?.prompt, 2000) || (categoryId === "image-understanding"
+      ? "ছবিটিতে কী দেখা যাচ্ছে? বিস্তারিতভাবে বর্ণনা করো।"
+      : categoryId === "pdf-document"
+        ? "এই PDF-টি বিশ্লেষণ করে মূল বিষয়, গুরুত্বপূর্ণ তথ্য ও সারাংশ দাও।"
+        : "Translate the following text into " + target + ". Preserve meaning and formatting; return only the translation.");
+    const content = [];
+    if (categoryId === "translation") content.push({ type: "text", text: prompt + "\n\n" + textInput });
+    else if (categoryId === "image-understanding") {
+      content.push({ type: "image", source: { type: "base64", media_type: file.mimeType, data: file.buffer.toString("base64") } });
+      content.push({ type: "text", text: prompt });
+    } else {
+      content.push({ type: "document", source: { type: "base64", media_type: "application/pdf", data: file.buffer.toString("base64") } });
+      content.push({ type: "text", text: prompt });
+    }
+    let lastError;
+    for (const provider of providers) {
+      const t = Date.now();
+      try {
+        const answer = await runAnthropicMessage(provider, content, 3000);
+        if (!answer) throw new Error("Anthropic returned an empty response");
+        await logCapability(categoryId, provider, "success", "ANTHROPIC_" + categoryId.toUpperCase().replace(/-/g, "_") + "_OK", "Anthropic capability executed.", Date.now() - t, req.user.uid);
+        res.set("Cache-Control", "no-store");
+        return res.json({ ok: true, result: answer, provider: safeText(provider.name, 80), quota, durationMs: Date.now() - startedAt });
+      } catch (error) {
+        lastError = error;
+        const safe = safeProviderTestError(error);
+        await logCapability(categoryId, provider, "error", safe.code, safe.message, Date.now() - t, req.user.uid, Number(error?.status || 0) || null);
+      }
+    }
+    const safe = safeProviderTestError(lastError || new Error("No Anthropic provider"));
+    return res.status(502).json({ ok: false, code: safe.code, error: "Anthropic capability request সম্পন্ন হয়নি। Model ও API permissions যাচাই করো।" });
+  } catch (error) {
+    console.error("Anthropic capability failed:", categoryId, error.message);
+    return sendError(res, 500, "Anthropic capability request সম্পন্ন করা যায়নি।");
+  }
+});
+
 // GEMINI NATIVE DOCUMENT, VIDEO AND AUDIO UNDERSTANDING + TRANSLATION.
 app.post("/api/gemini/:categoryId/execute", requireUser, async (req, res) => {
   const startedAt = Date.now();
