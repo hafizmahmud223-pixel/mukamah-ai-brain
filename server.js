@@ -16,6 +16,7 @@ import { buildRealtimeClientSecretRequest, buildRealtimeClientSecretURL, extract
 import { parsePdfDocumentData as parsePdfDocumentDataStrict, validatePdfText } from "./pdf-document-adapter.js";
 import { parseOCRImageData, extractOCROpenAIText, extractOCRGeminiText } from "./ocr-adapter.js";
 import { normalizeTranslationInput, normalizeTranslationTarget, buildTranslationPrompt, extractTranslationText } from "./translation-adapter.js";
+import { normalizeEmbeddingInput, extractEmbeddingResult } from "./embedding-adapter.js";
 
 dotenv.config();
 
@@ -1884,7 +1885,7 @@ app.post("/api/capabilities/:categoryId/execute", requireUser, requireEnabledAPI
   if (!supported.has(categoryId)) return sendError(res, 404, "এই Category-র Execution Adapter এখনো চালু নয়।");
   if (!firebaseReady) return sendError(res, 503, "Capability database প্রস্তুত নয়।");
   try {
-    const input = categoryId === "translation" ? normalizeTranslationInput(req.body?.text) : safeText(req.body?.text, 12000);
+    const input = categoryId === "translation" ? normalizeTranslationInput(req.body?.text) : categoryId === "embeddings-vector" ? normalizeEmbeddingInput(req.body?.input ?? req.body?.text) : safeText(req.body?.text, 12000);
     if (!input) return sendError(res, 400, "Text দিতে হবে।");
     const quota = await reserveMessage(req.user.uid, req.isAnonymous);
     if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
@@ -1934,9 +1935,7 @@ app.post("/api/capabilities/:categoryId/execute", requireUser, requireEnabledAPI
           output = extractTranslationText(completion);
         } else if (categoryId === "embeddings-vector") {
           const result = await client.embeddings.create({ model: provider.model, input });
-          const vector = result?.data?.[0]?.embedding;
-          if (!Array.isArray(vector) || !vector.length || vector.length > 20000) throw new Error("Invalid embedding result");
-          output = { embedding: vector, dimensions: vector.length, model: safeText(result.model, 100) };
+          output = extractEmbeddingResult(result, Array.isArray(input) ? input.length : 1);
         } else {
           const result = await client.moderations.create({ model: provider.model, input });
           const item = result?.results?.[0];

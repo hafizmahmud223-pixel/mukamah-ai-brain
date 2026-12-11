@@ -12,6 +12,7 @@ import { buildRealtimeClientSecretRequest, buildRealtimeClientSecretURL, extract
 import { parsePdfDocumentData, validatePdfText } from "./pdf-document-adapter.js";
 import { parseOCRImageData, extractOCROpenAIText, extractOCRGeminiText } from "./ocr-adapter.js";
 import { normalizeTranslationInput, normalizeTranslationTarget, buildTranslationPrompt, extractTranslationText } from "./translation-adapter.js";
+import { normalizeEmbeddingInput, extractEmbeddingResult } from "./embedding-adapter.js";
 const categories=["image-generation","image-understanding","video-generation","video-understanding","web-search","web-browsing","speech-to-text","text-to-speech","realtime-voice","pdf-document","ocr","translation","audio-understanding","music-generation","embeddings-vector","moderation","code-execution"];
 test("registry exposes all 17 non-chat capability categories",()=>assert.deepEqual(getAPIAdapterCatalog().map(x=>x.categoryId),categories));
 test("implemented adapters are available for supported category pairs",()=>{
@@ -33,9 +34,12 @@ test("DNS validation rejects mixed public and private answers",async()=>{
 });
 test("custom REST response mappings validate all three schemas",()=>{
  assert.equal(extractCustomRestResult({translation:"হ্যালো"},"translation"),"হ্যালো");
- assert.deepEqual(extractCustomRestResult({data:[{embedding:[0.1,0.2]}]},"embeddings-vector"),{embedding:[0.1,0.2],dimensions:2,model:""});
+ assert.deepEqual(extractCustomRestResult({data:[{index:0,embedding:[0.1,0.2]}]},"embeddings-vector"),{embedding:[0.1,0.2],dimensions:2,model:""});
+ assert.deepEqual(extractCustomRestResult({model:"embed-test",data:[{index:1,embedding:[0.3,0.4]},{index:0,embedding:[0.1,0.2]}]},"embeddings-vector"),{embeddings:[[0.1,0.2],[0.3,0.4]],dimensions:2,count:2,model:"embed-test"});
  assert.deepEqual(extractCustomRestResult({result:{flagged:true,categories:{spam:true}}},"moderation"),{flagged:true,categories:{spam:true},categoryScores:{}});
  assert.throws(()=>extractCustomRestResult({embedding:[1,"x"]},"embeddings-vector"));
+ assert.throws(()=>extractCustomRestResult({data:[{embedding:[1,2]},{embedding:[1]}]},"embeddings-vector"));
+ assert.throws(()=>extractCustomRestResult({embedding:[1,Infinity]},"embeddings-vector"));
  assert.throws(()=>extractCustomRestResult({flagged:"yes"},"moderation"));
 });
 
@@ -336,4 +340,24 @@ test("Audio Understanding registry exposes only the implemented Gemini execution
  const category=getCategoryAdapterCatalog("audio-understanding");
  assert.equal(category.find(item=>item.id==="gemini-native")?.status,"available");
  assert.equal(category.find(item=>item.id==="custom-rest")?.status,"connectivity-only");
+});
+
+
+test("Embedding adapter validates single and batched input with bounded size",()=>{
+ assert.equal(normalizeEmbeddingInput("  hello  "),"hello");
+ assert.deepEqual(normalizeEmbeddingInput(["hello","world"]),["hello","world"]);
+ assert.equal(normalizeEmbeddingInput("x".repeat(12001)),"");
+ assert.equal(normalizeEmbeddingInput([""]), "");
+ assert.equal(normalizeEmbeddingInput(Array(17).fill("x")),"");
+ assert.equal(normalizeEmbeddingInput(["x".repeat(7000),"y".repeat(6000)]),"");
+ assert.equal(normalizeEmbeddingInput(null),"");
+});
+
+test("Embedding adapter validates finite, dimension-consistent provider vectors",()=>{
+ assert.deepEqual(extractEmbeddingResult({model:"embed-v1",data:[{index:0,embedding:[0.1,0.2]}]},1),{embedding:[0.1,0.2],dimensions:2,model:"embed-v1"});
+ assert.deepEqual(extractEmbeddingResult({model:"embed-v1",data:[{index:1,embedding:[0.3,0.4]},{index:0,embedding:[0.1,0.2]}]},2),{embeddings:[[0.1,0.2],[0.3,0.4]],dimensions:2,count:2,model:"embed-v1"});
+ assert.throws(()=>extractEmbeddingResult({data:[{embedding:[1,2]}]},2));
+ assert.throws(()=>extractEmbeddingResult({data:[{embedding:[1,2]},{embedding:[3]}]},2));
+ assert.throws(()=>extractEmbeddingResult({data:[{embedding:[1,NaN]}]},1));
+ assert.throws(()=>extractEmbeddingResult({data:[]},1));
 });

@@ -52,10 +52,21 @@ export async function assertPublicCustomRestHost(hostname, resolver = dnsLookup)
 export function extractCustomRestResult(payload, categoryId) {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("Custom REST response JSON object হতে হবে।");
   if (categoryId === "embeddings-vector") {
-    const vector = payload.embedding ?? payload.data?.[0]?.embedding ?? payload.result?.embedding;
-    if (!Array.isArray(vector) || !vector.length || vector.length > 20000 ||
-        vector.some(v => typeof v !== "number" || !Number.isFinite(v))) throw new Error("Invalid embedding vector");
-    return { embedding: vector, dimensions: vector.length, model: String(payload.model || "").slice(0,100) };
+    const data = Array.isArray(payload.data) ? payload.data : null;
+    const vectors = data
+      ? data.slice().sort((a, b) => Number(a?.index ?? 0) - Number(b?.index ?? 0)).map(item => item?.embedding)
+      : [payload.embedding ?? payload.result?.embedding];
+    if (!vectors.length || vectors.length > 16 || vectors.some(vector =>
+      !Array.isArray(vector) || !vector.length || vector.length > 20000 ||
+      vector.some(value => typeof value !== "number" || !Number.isFinite(value)))) {
+      throw new Error("Invalid embedding vector");
+    }
+    const dimensions = vectors[0].length;
+    if (vectors.some(vector => vector.length !== dimensions)) throw new Error("Embedding dimensions do not match");
+    const model = String(payload.model || "").slice(0,100);
+    return vectors.length === 1
+      ? { embedding: vectors[0], dimensions, model }
+      : { embeddings: vectors, dimensions, count: vectors.length, model };
   }
   if (categoryId === "moderation") {
     const item = payload.result && typeof payload.result === "object" ? payload.result : payload;
