@@ -1,0 +1,65 @@
+// Capability adapter registry for MUKAMAH AI.
+// This registry describes which protocol-specific execution adapter is available.
+// A successful connectivity probe does NOT imply that a capability is executable.
+export const API_ADAPTERS = Object.freeze({
+  "openai-compatible": Object.freeze({
+    id: "openai-compatible",
+    name: "OpenAI-compatible REST",
+    status: "connectivity-only",
+    probe: "GET /models",
+    note: "Models endpoint connectivity is checked; capability execution adapters are added separately."
+  }),
+  "gemini-native": Object.freeze({
+    id: "gemini-native",
+    name: "Google Gemini Native",
+    status: "planned",
+    probe: null,
+    note: "Native Gemini request and response mapping is not enabled yet."
+  }),
+  "anthropic-messages": Object.freeze({
+    id: "anthropic-messages",
+    name: "Anthropic Messages",
+    status: "planned",
+    probe: null,
+    note: "Anthropic Messages request and response mapping is not enabled yet."
+  }),
+  "custom-rest": Object.freeze({
+    id: "custom-rest",
+    name: "Custom REST",
+    status: "planned",
+    probe: null,
+    note: "Custom endpoint schema, authentication mapping and response validation are not enabled yet."
+  })
+});
+
+const CATEGORY_ADAPTERS = Object.freeze({
+  "image-generation": ["openai-compatible", "gemini-native", "custom-rest"],
+  "image-understanding": ["openai-compatible", "gemini-native", "anthropic-messages", "custom-rest"],
+  "video-generation": ["custom-rest"],
+  "video-understanding": ["gemini-native", "custom-rest"],
+  "web-search": ["custom-rest"],
+  "web-browsing": ["custom-rest"],
+  "speech-to-text": ["openai-compatible", "custom-rest"],
+  "text-to-speech": ["openai-compatible", "custom-rest"],
+  "realtime-voice": ["custom-rest"],
+  "pdf-document": ["openai-compatible", "gemini-native", "anthropic-messages", "custom-rest"],
+  "ocr": ["openai-compatible", "gemini-native", "custom-rest"],
+  "translation": ["openai-compatible", "gemini-native", "anthropic-messages", "custom-rest"],
+  "audio-understanding": ["openai-compatible", "gemini-native", "custom-rest"],
+  "music-generation": ["custom-rest"],
+  "embeddings-vector": ["openai-compatible", "custom-rest"],
+  "moderation": ["openai-compatible", "custom-rest"],
+  "code-execution": ["custom-rest"]
+});
+
+export function getCategoryAdapterCatalog(categoryId) {
+  const ids = CATEGORY_ADAPTERS[categoryId] || [];
+  return ids.map(id => ({ ...API_ADAPTERS[id] }));
+}
+
+export function getAPIAdapterCatalog() {
+  return Object.entries(CATEGORY_ADAPTERS).map(([categoryId, adapterIds]) => ({
+    categoryId,
+    adapters: adapterIds.map(id => ({ ...API_ADAPTERS[id] }))
+  }));
+}
