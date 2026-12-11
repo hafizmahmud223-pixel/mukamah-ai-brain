@@ -76,7 +76,8 @@ function setCapabilityStatus(categoryId, id, adapter) {
   const pistonReady = id === "piston-sandbox" && categoryId === "code-execution";
   const vertexReady = id === "vertex-ai-service-account"
     && (categoryId === "music-generation" || categoryId === "video-generation");
-  if (!openAIReady && !geminiReady && !anthropicReady && !vertexReady && !pistonReady) return adapter;
+  const customRestReady = id === "custom-rest" && ["translation", "embeddings-vector", "moderation"].includes(categoryId);
+  if (!openAIReady && !geminiReady && !anthropicReady && !vertexReady && !pistonReady && !customRestReady) return adapter;
   adapter.status = "available";
   const notes = {
     "image-understanding": "Image analysis endpoint available through OpenAI-compatible, Gemini native and Anthropic Messages protocols; selected model must support image input.",
@@ -97,7 +98,9 @@ function setCapabilityStatus(categoryId, id, adapter) {
     "code-execution": "Piston isolated execution endpoint available; an authorized Piston service and runtime are required.",
     "ocr": "OCR extraction endpoint available; selected model must support image input."
   };
-  adapter.note = notes[categoryId];
+  adapter.note = customRestReady
+    ? "Custom REST JSON POST execution is available for this category. HTTPS hostname must be allowlisted in CUSTOM_REST_ALLOWED_HOSTS; response must match the documented JSON shape."
+    : notes[categoryId];
   return adapter;
 }
 

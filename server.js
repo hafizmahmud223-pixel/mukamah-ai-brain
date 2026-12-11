@@ -5,6 +5,7 @@ import OpenAI, { toFile } from "openai";
 import admin from "firebase-admin";
 import crypto from "node:crypto";
 import { getAPIAdapterCatalog, getCategoryAdapterCatalog } from "./api-adapters.js";
+import { normalizeAllowedHosts, validateCustomRestURL, assertPublicCustomRestHost, extractCustomRestResult } from "./custom-rest-adapter.js";
 
 dotenv.config();
 
@@ -1160,6 +1161,8 @@ function publicUniversalAPIProvider(provider, index, categoryId = "") {
         && provider.protocol === "vertex-ai-service-account"
         && ["veo-3.1-generate-001", "veo-3.1-fast-generate-001"].includes(provider.model)
         && new URL(provider.baseURL).pathname.endsWith("/models"))
+      || (["translation", "embeddings-vector", "moderation"].includes(categoryId)
+        && provider.protocol === "custom-rest")
       ? "available"
       : adapter?.status === "connectivity-only"
         ? "not-executable"
@@ -1273,8 +1276,16 @@ app.put("/api/admin/api-providers", requireUser, requireOwner, async (req, res) 
       }
 
       let baseURL;
-      try { baseURL = normalizeProviderBaseURL(item.baseURL); }
-      catch (error) { return sendError(res, 400, error.message); }
+      try {
+        if (protocol === "custom-rest") {
+          const allowedHosts = normalizeAllowedHosts(process.env.CUSTOM_REST_ALLOWED_HOSTS);
+          const customURL = validateCustomRestURL(item.baseURL, allowedHosts);
+          await assertPublicCustomRestHost(customURL.hostname);
+          baseURL = customURL.toString().replace(/\/$/, "");
+        } else {
+          baseURL = normalizeProviderBaseURL(item.baseURL);
+        }
+      } catch (error) { return sendError(res, 400, error.message); }
 
       const previous = oldById.get(id);
       let encryptedApiKey = previous?.encryptedApiKey || null;
@@ -1876,14 +1887,52 @@ app.post("/api/capabilities/:categoryId/execute", requireUser, requireEnabledAPI
     const quota = await reserveMessage(req.user.uid, req.isAnonymous);
     if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
     const providers = await getEnabledOpenAIProviders(categoryId);
-    if (!providers.length) return sendError(res, 503, "এই Category-র OpenAI-compatible Provider চালু নেই।");
+    const customSnap = await db.collection("adminSettings").doc("apiProviders_" + categoryId).get();
+    const customConfig = customSnap.exists ? customSnap.data() : {};
+    const customProviders = (Array.isArray(customConfig?.providers) ? customConfig.providers : [])
+      .filter(provider => provider?.enabled === true && provider?.protocol === "custom-rest"
+        && provider?.encryptedApiKey && provider?.baseURL && provider?.model)
+      .sort((a, b) => a.id === customConfig?.primaryProviderId ? -1 : b.id === customConfig?.primaryProviderId ? 1
+        : (Number(a.priority) || 0) - (Number(b.priority) || 0));
+    const allProviders = [...providers, ...customProviders].sort((a, b) =>
+      a.id === customConfig?.primaryProviderId ? -1 : b.id === customConfig?.primaryProviderId ? 1
+        : (Number(a.priority) || 0) - (Number(b.priority) || 0));
+    if (!allProviders.length) return sendError(res, 503, "এই Category-র কোনো কার্যকর Provider চালু নেই।");
     let lastError;
-    for (const provider of providers) {
+    for (const provider of allProviders) {
       const t = Date.now();
       try {
-        const client = new OpenAI({ apiKey: decryptProviderApiKey(provider.encryptedApiKey), baseURL: provider.baseURL, timeout: 45000, maxRetries: 0 });
         let output;
-        if (categoryId === "translation") {
+        if (provider.protocol === "custom-rest") {
+          const allowedHosts = normalizeAllowedHosts(process.env.CUSTOM_REST_ALLOWED_HOSTS);
+          const endpoint = validateCustomRestURL(provider.baseURL, allowedHosts);
+          await assertPublicCustomRestHost(endpoint.hostname);
+          const controller = new AbortController();
+          const timeout = setTimeout(() => controller.abort(), 20000);
+          try {
+            const response = await fetch(endpoint, {
+              method: "POST", redirect: "error", signal: controller.signal,
+              headers: {
+                "Accept": "application/json", "Content-Type": "application/json",
+                "Authorization": "Bearer " + decryptProviderApiKey(provider.encryptedApiKey)
+              },
+              body: JSON.stringify({
+                model: provider.model, input, text: input, prompt: input, category: categoryId,
+                ...(categoryId === "translation" ? { targetLanguage: safeText(req.body?.targetLanguage, 40) || "Bengali" } : {})
+              })
+            });
+            const declaredLength = Number(response.headers.get("content-length") || 0);
+            if (declaredLength > 1024 * 1024) throw new Error("Custom REST response too large");
+            const raw = await response.text();
+            if (Buffer.byteLength(raw, "utf8") > 1024 * 1024) throw new Error("Custom REST response too large");
+            if (!response.ok) { const error = new Error("Custom REST provider request failed"); error.status = response.status; throw error; }
+            let payload;
+            try { payload = JSON.parse(raw); } catch { throw new Error("Custom REST returned invalid JSON"); }
+            output = extractCustomRestResult(payload, categoryId);
+          } finally { clearTimeout(timeout); }
+        } else {
+          const client = new OpenAI({ apiKey: decryptProviderApiKey(provider.encryptedApiKey), baseURL: provider.baseURL, timeout: 45000, maxRetries: 0 });
+          if (categoryId === "translation") {
           const target = safeText(req.body?.targetLanguage, 40) || "Bengali";
           const completion = await client.chat.completions.create({
             model: provider.model,
@@ -1904,6 +1953,7 @@ app.post("/api/capabilities/:categoryId/execute", requireUser, requireEnabledAPI
           const item = result?.results?.[0];
           if (!item) throw new Error("Invalid moderation result");
           output = { flagged: item.flagged === true, categories: item.categories || {}, categoryScores: item.category_scores || {} };
+          }
         }
         if (!output || (typeof output === "string" && !output.trim())) throw new Error("Empty capability response");
         await logCapability(categoryId, provider, "success", categoryId.toUpperCase().replace(/-/g, "_") + "_OK", "Capability executed.", Date.now() - t, req.user.uid);
