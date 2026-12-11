@@ -2493,21 +2493,26 @@ app.post("/api/admin/api-providers/test", requireUser, requireOwner, async (req,
     const provider = providers.find(item => item.id === providerId);
     if (!provider) return sendError(res, 404, "এই Category-তে Provider পাওয়া যায়নি।");
     providerName = safeText(provider.name, 80);
-    if (!["openai-compatible", "gemini-native", "anthropic-messages"].includes(provider.protocol)) {
+    if (!["openai-compatible", "gemini-native", "anthropic-messages", "vertex-ai-service-account", "piston-sandbox"].includes(provider.protocol)) {
       return sendError(res, 400, "এই Protocol-এর Connection Test এখনো সমর্থিত নয়।");
     }
-    if (!provider.encryptedApiKey) return sendError(res, 400, "এই Provider-এর API Key সংরক্ষিত নেই।");
+    // Public Piston-compatible runners may not require a token; all other
+    // supported protocols require an encrypted credential before probing.
+    if (provider.protocol !== "piston-sandbox" && !provider.encryptedApiKey) {
+      return sendError(res, 400, "এই Provider-এর API Key বা Service Account সংরক্ষিত নেই।");
+    }
 
-    const apiKey = decryptProviderApiKey(provider.encryptedApiKey);
-    await probeUniversalAPIProvider(provider, apiKey);
+    const apiKey = provider.encryptedApiKey ? decryptProviderApiKey(provider.encryptedApiKey) : "";
+    const probeResult = await probeUniversalAPIProvider(provider, apiKey);
 
     const durationMs = Date.now() - startedAt;
+    const probeMessage = safeText(probeResult?.message, 240);
     await writeUniversalAPIProviderLog(categoryId, {
       providerId,
       providerName,
       result: "success",
       code: "CONNECTED",
-      message: "Models endpoint সফলভাবে উত্তর দিয়েছে।",
+      message: probeMessage || "Provider connection probe succeeded.",
       durationMs,
       testedBy: req.user.uid
     });
@@ -2517,7 +2522,7 @@ app.post("/api/admin/api-providers/test", requireUser, requireOwner, async (req,
       categoryId,
       providerId,
       result: "success",
-      message: "Provider-এর Models endpoint-এ সংযোগ সফল হয়েছে।",
+      message: probeMessage || "Provider-এর Connection Test সফল হয়েছে।",
       durationMs
     });
   } catch (error) {
