@@ -1923,8 +1923,23 @@ app.post("/api/capabilities/:categoryId/execute", requireUser, requireEnabledAPI
             });
             const declaredLength = Number(response.headers.get("content-length") || 0);
             if (declaredLength > 1024 * 1024) throw new Error("Custom REST response too large");
-            const raw = await response.text();
-            if (Buffer.byteLength(raw, "utf8") > 1024 * 1024) throw new Error("Custom REST response too large");
+            if (!response.body) throw new Error("Custom REST response body is empty");
+            const reader = response.body.getReader();
+            const chunks = [];
+            let received = 0;
+            try {
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                received += value.byteLength;
+                if (received > 1024 * 1024) {
+                  await reader.cancel();
+                  throw new Error("Custom REST response too large");
+                }
+                chunks.push(Buffer.from(value));
+              }
+            } finally { reader.releaseLock(); }
+            const raw = Buffer.concat(chunks).toString("utf8");
             if (!response.ok) { const error = new Error("Custom REST provider request failed"); error.status = response.status; throw error; }
             let payload;
             try { payload = JSON.parse(raw); } catch { throw new Error("Custom REST returned invalid JSON"); }
