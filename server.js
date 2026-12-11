@@ -1081,6 +1081,164 @@ app.put("/api/admin/api-categories", requireUser, requireOwner, async (req, res)
   }
 });
 
+// OWNER UNIVERSAL API PROVIDERS.
+// Provider credentials are encrypted at rest. Chat & Text uses the legacy AI Provider Manager.
+function publicUniversalAPIProvider(provider, index) {
+  return {
+    id: provider.id,
+    name: provider.name,
+    protocol: provider.protocol,
+    baseURL: provider.baseURL,
+    model: provider.model,
+    enabled: provider.enabled === true,
+    priority: Number.isInteger(provider.priority) ? provider.priority : index,
+    hasApiKey: Boolean(provider.encryptedApiKey)
+  };
+}
+
+async function getAPICategoryById(categoryId) {
+  const snap = await db.collection("adminSettings").doc("apiCategories").get();
+  const categories = snap.exists && Array.isArray(snap.data()?.categories)
+    ? snap.data().categories
+    : DEFAULT_API_CATEGORIES;
+  return categories.find(category => category.id === categoryId) || null;
+}
+
+app.get("/api/admin/api-providers", requireUser, requireOwner, async (req, res) => {
+  try {
+    if (!firebaseReady) return sendError(res, 503, "API Provider database প্রস্তুত নয়।");
+    const categoryId = safeText(req.query.categoryId, 64);
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(categoryId)) {
+      return sendError(res, 400, "সঠিক API Category ID দিতে হবে।");
+    }
+    if (categoryId === "chat-text") {
+      return sendError(res, 400, "Chat & Text AI আগের AI Provider Manager থেকে পরিচালিত হয়।");
+    }
+    const category = await getAPICategoryById(categoryId);
+    if (!category) return sendError(res, 404, "API Category পাওয়া যায়নি।");
+
+    const snap = await db.collection("adminSettings").doc("apiProviders_" + categoryId).get();
+    const providers = snap.exists && Array.isArray(snap.data()?.providers)
+      ? snap.data().providers
+      : [];
+    res.set("Cache-Control", "no-store");
+    return res.json({
+      ok: true,
+      categoryId,
+      primaryProviderId: snap.exists ? safeText(snap.data()?.primaryProviderId, 64) : "",
+      providers: providers
+        .map((provider, index) => publicUniversalAPIProvider(provider, index))
+        .sort((a, b) => a.priority - b.priority)
+    });
+  } catch (error) {
+    console.error("Admin universal API providers read:", error.message);
+    return sendError(res, 500, "API Provider তালিকা লোড করা যায়নি।");
+  }
+});
+
+app.put("/api/admin/api-providers", requireUser, requireOwner, async (req, res) => {
+  try {
+    if (!firebaseReady) return sendError(res, 503, "API Provider database প্রস্তুত নয়।");
+    const input = req.body || {};
+    const categoryId = safeText(input.categoryId, 64);
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(categoryId)) {
+      return sendError(res, 400, "সঠিক API Category ID দিতে হবে।");
+    }
+    if (categoryId === "chat-text") {
+      return sendError(res, 400, "Chat & Text AI আগের AI Provider Manager থেকেই পরিচালনা করতে হবে।");
+    }
+    const category = await getAPICategoryById(categoryId);
+    if (!category) return sendError(res, 404, "API Category পাওয়া যায়নি।");
+    if (!Array.isArray(input.providers)) {
+      return sendError(res, 400, "API Provider তালিকা সঠিক নয়।");
+    }
+
+    const ref = db.collection("adminSettings").doc("apiProviders_" + categoryId);
+    const existingSnap = await ref.get();
+    const oldProviders = existingSnap.exists && Array.isArray(existingSnap.data()?.providers)
+      ? existingSnap.data().providers
+      : [];
+    const oldById = new Map(oldProviders.map(provider => [provider.id, provider]));
+    const seen = new Set();
+    const providers = [];
+
+    for (let index = 0; index < input.providers.length; index++) {
+      const item = input.providers[index];
+      const id = safeText(item?.id, 64);
+      const name = safeText(item?.name, 80);
+      const model = safeText(item?.model, 160);
+      const protocol = safeText(item?.protocol || "openai-compatible", 40).toLowerCase();
+      if (!/^[a-zA-Z0-9_-]{1,64}$/.test(id) || seen.has(id)) {
+        return sendError(res, 400, "প্রতিটি Provider ID আলাদা ও সঠিক হতে হবে।");
+      }
+      seen.add(id);
+      if (!name || !model || typeof item.enabled !== "boolean") {
+        return sendError(res, 400, "Provider-এর নাম, Model ও Enabled অবস্থা দিতে হবে।");
+      }
+      if (protocol !== "openai-compatible") {
+        return sendError(res, 400, "এই ধাপে openai-compatible Protocol সমর্থিত।");
+      }
+
+      let baseURL;
+      try { baseURL = normalizeProviderBaseURL(item.baseURL); }
+      catch (error) { return sendError(res, 400, error.message); }
+
+      const previous = oldById.get(id);
+      let encryptedApiKey = previous?.encryptedApiKey || null;
+      if (item.removeApiKey === true) encryptedApiKey = null;
+      const newApiKey = typeof item.apiKey === "string" ? item.apiKey.trim() : "";
+      if (newApiKey) {
+        if (newApiKey.length > 8000) return sendError(res, 400, "API Key অনেক বড়।");
+        try { encryptedApiKey = encryptProviderApiKey(newApiKey); }
+        catch (error) {
+          console.error("Universal API key encryption unavailable:", error.message);
+          return sendError(res, 503, "API Key এনক্রিপশনের ব্যবস্থা প্রস্তুত নয়।");
+        }
+      }
+      if (!encryptedApiKey) {
+        return sendError(res, 400, "প্রতিটি Provider সংরক্ষণের জন্য API Key দিতে হবে।");
+      }
+
+      providers.push({
+        id,
+        name,
+        protocol,
+        baseURL,
+        model,
+        enabled: item.enabled,
+        priority: index,
+        encryptedApiKey
+      });
+    }
+
+    const primaryProviderId = safeText(input.primaryProviderId, 64);
+    if (primaryProviderId) {
+      const primary = providers.find(provider => provider.id === primaryProviderId);
+      if (!primary || !primary.enabled || !primary.encryptedApiKey) {
+        return sendError(res, 400, "Primary Provider চালু থাকতে হবে এবং API Key সংরক্ষিত থাকতে হবে।");
+      }
+    }
+
+    await ref.set({
+      categoryId,
+      primaryProviderId,
+      providers,
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedBy: req.user.uid
+    });
+    res.set("Cache-Control", "no-store");
+    return res.json({
+      ok: true,
+      categoryId,
+      primaryProviderId,
+      providers: providers.map(publicUniversalAPIProvider)
+    });
+  } catch (error) {
+    console.error("Admin universal API providers save:", error.message);
+    return sendError(res, 500, "API Provider Settings সংরক্ষণ করা যায়নি।");
+  }
+});
+
 // OWNER AI PROVIDERS: API KEYS ARE ENCRYPTED AT REST AND NEVER RETURNED.
 function publicAIProvider(provider) {
   return {
