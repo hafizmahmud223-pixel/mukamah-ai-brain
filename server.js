@@ -4,6 +4,7 @@ import dotenv from "dotenv";
 import OpenAI from "openai";
 import admin from "firebase-admin";
 import crypto from "node:crypto";
+import { getAPIAdapterCatalog, getCategoryAdapterCatalog } from "./api-adapters.js";
 
 dotenv.config();
 
@@ -1001,6 +1002,35 @@ function publicAPICategory(category, index) {
     ...(category.systemManaged === true ? { systemManaged: true } : {})
   };
 }
+
+// Owner-only capability adapter catalog for the future Universal API UI.
+app.get("/api/admin/api-adapters", requireUser, requireOwner, async (req, res) => {
+  try {
+    const categoryId = safeText(req.query.categoryId, 64);
+    res.set("Cache-Control", "no-store");
+    if (categoryId) {
+      if (categoryId === "chat-text") {
+        return res.json({
+          ok: true,
+          categoryId,
+          managedBy: "existing-ai-provider-manager",
+          adapters: []
+        });
+      }
+      const category = await getAPICategoryById(categoryId);
+      if (!category) return sendError(res, 404, "API Category পাওয়া যায়নি।");
+      return res.json({
+        ok: true,
+        categoryId,
+        adapters: getCategoryAdapterCatalog(categoryId)
+      });
+    }
+    return res.json({ ok: true, adapters: getAPIAdapterCatalog() });
+  } catch (error) {
+    console.error("Admin API adapter catalog:", error.message);
+    return sendError(res, 500, "API Adapter তালিকা লোড করা যায়নি।");
+  }
+});
 
 app.get("/api/admin/api-categories", requireUser, requireOwner, async (_req, res) => {
   try {
