@@ -9,6 +9,7 @@ import { parseVideoUnderstandingData, extractGeminiVideoUnderstandingText, build
 import { parseAudioTranscriptionData, extractTranscriptionText, readSpeechOutputBytes } from "./audio-adapter.js";
 import { buildRealtimeClientSecretRequest, buildRealtimeClientSecretURL, extractRealtimeClientSecret } from "./realtime-voice-adapter.js";
 import { parsePdfDocumentData, validatePdfText } from "./pdf-document-adapter.js";
+import { parseOCRImageData, extractOCROpenAIText, extractOCRGeminiText } from "./ocr-adapter.js";
 const categories=["image-generation","image-understanding","video-generation","video-understanding","web-search","web-browsing","speech-to-text","text-to-speech","realtime-voice","pdf-document","ocr","translation","audio-understanding","music-generation","embeddings-vector","moderation","code-execution"];
 test("registry exposes all 17 non-chat capability categories",()=>assert.deepEqual(getAPIAdapterCatalog().map(x=>x.categoryId),categories));
 test("implemented adapters are available for supported category pairs",()=>{
@@ -233,4 +234,31 @@ test("PDF Document adapter safely bounds accompanying questions",()=>{
  assert.equal(validatePdfText("a" + String.fromCharCode(0) + "b"),"ab");
  assert.equal(validatePdfText("x".repeat(30),10).length,10);
  assert.equal(validatePdfText(null),"");
+});
+
+
+test("OCR adapter validates PNG, JPEG and WEBP signatures and enforces size",()=>{
+ const png=Buffer.from([137,80,78,71,13,10,26,10,0,0,0,0]);
+ const jpeg=Buffer.from([255,216,255,0,1,2]);
+ const webp=Buffer.from("RIFF0000WEBP","ascii");
+ for(const [mime,bytes] of [["image/png",png],["image/jpeg",jpeg],["image/webp",webp]]) {
+  const data="data:"+mime+";base64,"+bytes.toString("base64");
+  const parsed=parseOCRImageData(data,1024);
+  assert.equal(parsed.mimeType,mime);
+  assert.deepEqual(parsed.buffer,bytes);
+ }
+ assert.equal(parseOCRImageData("data:image/png;base64,"+jpeg.toString("base64")),null);
+ assert.equal(parseOCRImageData("data:image/svg+xml;base64,"+png.toString("base64")),null);
+ assert.equal(parseOCRImageData("data:image/png;base64,"+png.toString("base64"),4),null);
+ assert.equal(parseOCRImageData("not-a-data-url"),null);
+ assert.equal(parseOCRImageData("data:image/png;base64,"+png.toString("base64"),1024*1024+1),null);
+});
+
+test("OCR adapter normalizes OpenAI and Gemini text and rejects empty responses",()=>{
+ assert.equal(extractOCROpenAIText({choices:[{message:{content:"  Invoice 123  "}}]}),"Invoice 123");
+ assert.equal(extractOCROpenAIText({choices:[{message:{content:[{type:"text",text:"Line 1"},{type:"text",text:"Line 2"}]}}]}),"Line 1\nLine 2");
+ assert.equal(extractOCRGeminiText("Detected text"),"Detected text");
+ assert.throws(()=>extractOCROpenAIText({choices:[{message:{content:""}}]}));
+ assert.throws(()=>extractOCRGeminiText(""));
+ assert.equal(extractOCROpenAIText({choices:[{message:{content:"x".repeat(25000)}}]}).length,12000);
 });
