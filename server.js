@@ -1129,7 +1129,8 @@ function publicUniversalAPIProvider(provider, index, categoryId = "") {
     executionStatus: (
       ["image-understanding", "image-generation", "speech-to-text", "text-to-speech", "translation", "embeddings-vector", "moderation", "ocr"].includes(categoryId)
       && provider.protocol === "openai-compatible"
-    ) || (categoryId === "image-understanding" && provider.protocol === "gemini-native")
+    ) || (["image-understanding", "video-understanding", "web-search", "web-browsing", "pdf-document", "audio-understanding", "translation"].includes(categoryId)
+      && provider.protocol === "gemini-native")
       ? "available"
       : adapter?.status === "connectivity-only"
         ? "not-executable"
