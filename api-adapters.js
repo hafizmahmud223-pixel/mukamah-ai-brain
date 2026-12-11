@@ -52,34 +52,32 @@ const CATEGORY_ADAPTERS = Object.freeze({
   "code-execution": ["custom-rest"]
 });
 
+function setCapabilityStatus(categoryId, id, adapter) {
+  if (id !== "openai-compatible") return adapter;
+  const supported = ["image-understanding", "image-generation", "speech-to-text", "text-to-speech", "translation", "embeddings-vector", "moderation"];
+  if (!supported.includes(categoryId)) return adapter;
+  adapter.status = "available";
+  const notes = {
+    "image-understanding": "Image analysis endpoint available; selected model must support image input.",
+    "image-generation": "Image generation endpoint available; selected model must support image output.",
+    "speech-to-text": "Audio transcription endpoint available; selected model must support audio transcription.",
+    "text-to-speech": "Speech generation endpoint available; selected model must support audio output.",
+    "translation": "Text translation endpoint available through chat completions.",
+    "embeddings-vector": "Embedding endpoint available; selected model must support embeddings.",
+    "moderation": "Moderation endpoint available; selected model/provider must expose the Moderations API."
+  };
+  adapter.note = notes[categoryId];
+  return adapter;
+}
+
 export function getCategoryAdapterCatalog(categoryId) {
   const ids = CATEGORY_ADAPTERS[categoryId] || [];
-  return ids.map(id => {
-    const adapter = { ...API_ADAPTERS[id] };
-    if (categoryId === "image-understanding" && id === "openai-compatible") {
-      adapter.status = "available";
-      adapter.note = "Image Understanding execution is available through the Vision route when the selected model supports image input.";
-    }
-    if (categoryId === "image-generation" && id === "openai-compatible") {
-      adapter.status = "available";
-      adapter.note = "Image Generation execution is available through the image generation route when the selected model supports image output.";
-    }
-    return adapter;
-  });
+  return ids.map(id => setCapabilityStatus(categoryId, id, { ...API_ADAPTERS[id] }));
 }
 
 export function getAPIAdapterCatalog() {
   return Object.entries(CATEGORY_ADAPTERS).map(([categoryId, adapterIds]) => ({
     categoryId,
-    adapters: adapterIds.map(id => {
-      const adapter = { ...API_ADAPTERS[id] };
-      if (id === "openai-compatible" && ["image-understanding", "image-generation"].includes(categoryId)) {
-        adapter.status = "available";
-        adapter.note = categoryId === "image-understanding"
-          ? "Image Understanding execution is available through the Vision route when the selected model supports image input."
-          : "Image Generation execution is available through the image generation route when the selected model supports image output.";
-      }
-      return adapter;
-    })
+    adapters: adapterIds.map(id => setCapabilityStatus(categoryId, id, { ...API_ADAPTERS[id] }))
   }));
 }
