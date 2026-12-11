@@ -1367,6 +1367,48 @@ async function writeUniversalAPIProviderLog(categoryId, entry) {
 }
 
 // Shared OpenAI-compatible capability helpers.
+async function runGeminiGenerate(provider, contents, tools = undefined) {
+  const apiKey = decryptProviderApiKey(provider.encryptedApiKey);
+  const base = safeText(provider.baseURL, 500).replace(/\/$/, "");
+  const model = safeText(provider.model, 120).replace(/^models\//, "");
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 60000);
+  try {
+    const response = await fetch(base + "/models/" + encodeURIComponent(model) + ":generateContent?key=" + encodeURIComponent(apiKey), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: controller.signal,
+      body: JSON.stringify({
+        contents,
+        ...(tools ? { tools } : {}),
+        generationConfig: { maxOutputTokens: 3000 }
+      })
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const error = new Error("Gemini generateContent request failed");
+      error.status = response.status;
+      throw error;
+    }
+    const answer = safeText(payload?.candidates?.[0]?.content?.parts?.map(part => part.text || "").join("\n"), 24000);
+    if (!answer) throw new Error("Gemini returned an empty response");
+    return { answer, grounding: payload?.candidates?.[0]?.groundingMetadata || null };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+async function getEnabledGeminiProviders(categoryId) {
+  const snap = await db.collection("adminSettings").doc("apiProviders_" + categoryId).get();
+  const config = snap.exists ? snap.data() : {};
+  const providers = Array.isArray(config?.providers) ? config.providers : [];
+  const enabled = providers.filter(p => p?.enabled === true && p?.protocol === "gemini-native"
+    && p?.encryptedApiKey && p?.baseURL && p?.model);
+  const primaryId = safeText(config?.primaryProviderId, 64);
+  enabled.sort((a, b) => a.id === primaryId ? -1 : b.id === primaryId ? 1
+    : (Number(a.priority) || 0) - (Number(b.priority) || 0));
+  return enabled;
+}
+
 async function getEnabledVisionProviders(categoryId) {
   const snap = await db.collection("adminSettings").doc("apiProviders_" + categoryId).get();
   const config = snap.exists ? snap.data() : {};
@@ -1693,6 +1735,134 @@ app.post("/api/capabilities/:categoryId/execute", requireUser, async (req, res) 
   } catch (error) {
     console.error("Capability execution failed:", categoryId, error.message);
     return sendError(res, 500, "Capability request সম্পন্ন করা যায়নি।");
+  }
+});
+
+// GEMINI NATIVE DOCUMENT, VIDEO AND AUDIO UNDERSTANDING + TRANSLATION.
+app.post("/api/gemini/:categoryId/execute", requireUser, async (req, res) => {
+  const startedAt = Date.now();
+  const categoryId = safeText(req.params.categoryId, 64);
+  const mimeRules = {
+    "pdf-document": ["application/pdf", "text/plain"],
+    "video-understanding": ["video/mp4", "video/webm", "video/quicktime"],
+    "audio-understanding": ["audio/mpeg", "audio/mp3", "audio/wav", "audio/x-wav", "audio/mp4", "audio/m4a", "audio/webm", "audio/ogg", "audio/flac"]
+  };
+  if (!["pdf-document", "video-understanding", "audio-understanding", "translation"].includes(categoryId)) {
+    return sendError(res, 404, "এই Gemini Category-র Execution Adapter চালু নয়।");
+  }
+  if (!firebaseReady) return sendError(res, 503, "Gemini Capability database প্রস্তুত নয়।");
+  try {
+    const textInput = safeText(req.body?.text, 10000);
+    const file = req.body?.fileData ? validBase64Payload(req.body.fileData, 1024 * 1024) : null;
+    if (categoryId === "translation" && !textInput) return sendError(res, 400, "অনুবাদের জন্য Text দিতে হবে।");
+    if (categoryId !== "translation" && (!file || !mimeRules[categoryId].includes(file.mimeType))) {
+      return sendError(res, 400, "এই Category-র জন্য সমর্থিত File Data URL দিতে হবে (সর্বোচ্চ ১ MB)।");
+    }
+    const quota = await reserveMessage(req.user.uid, req.isAnonymous);
+    if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
+    const providers = await getEnabledGeminiProviders(categoryId);
+    if (!providers.length) return sendError(res, 503, "এই Category-র Gemini Native Provider চালু নেই।");
+    const target = safeText(req.body?.targetLanguage, 40) || "Bengali";
+    const prompt = safeText(req.body?.prompt, 2000) || ({
+      "pdf-document": "এই ডকুমেন্টটি বিশ্লেষণ করে মূল বিষয়, গুরুত্বপূর্ণ তথ্য ও সারাংশ দাও।",
+      "video-understanding": "এই ভিডিওর বিষয়বস্তু, দৃশ্য ও গুরুত্বপূর্ণ ঘটনাগুলো সংক্ষেপে বর্ণনা করো।",
+      "audio-understanding": "এই অডিও বিশ্লেষণ করে কথাবার্তা, শব্দ ও গুরুত্বপূর্ণ তথ্য বর্ণনা করো।",
+      translation: "Translate the text into " + target + ". Preserve meaning and formatting; return only the translation."
+    })[categoryId];
+    const parts = [{ text: categoryId === "translation" ? prompt + "\n\n" + textInput : prompt }];
+    if (file) parts.push({ inlineData: { mimeType: file.mimeType, data: file.buffer.toString("base64") } });
+    let lastError;
+    for (const provider of providers) {
+      const t = Date.now();
+      try {
+        const result = await runGeminiGenerate(provider, [{ parts }]);
+        await logCapability(categoryId, provider, "success", "GEMINI_" + categoryId.toUpperCase().replace(/-/g, "_") + "_OK", "Gemini capability executed.", Date.now() - t, req.user.uid);
+        res.set("Cache-Control", "no-store");
+        return res.json({ ok: true, result: result.answer, provider: safeText(provider.name, 80), quota, durationMs: Date.now() - startedAt });
+      } catch (error) {
+        lastError = error;
+        const safe = safeProviderTestError(error);
+        await logCapability(categoryId, provider, "error", safe.code, safe.message, Date.now() - t, req.user.uid, Number(error?.status || 0) || null);
+      }
+    }
+    const safe = safeProviderTestError(lastError || new Error("No Gemini provider"));
+    return res.status(502).json({ ok: false, code: safe.code, error: "Gemini capability request সম্পন্ন হয়নি। Provider Model ও File support যাচাই করো।" });
+  } catch (error) {
+    console.error("Gemini capability failed:", categoryId, error.message);
+    return sendError(res, 500, "Gemini capability request সম্পন্ন করা যায়নি।");
+  }
+});
+
+// GROUNDED WEB SEARCH through Gemini Google Search tool.
+app.post("/api/search/grounded", requireUser, async (req, res) => {
+  const startedAt = Date.now();
+  if (!firebaseReady) return sendError(res, 503, "Web Search database প্রস্তুত নয়।");
+  try {
+    const query = safeText(req.body?.query, 2000);
+    if (!query) return sendError(res, 400, "Search Query দিতে হবে।");
+    const quota = await reserveMessage(req.user.uid, req.isAnonymous);
+    if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
+    const providers = await getEnabledGeminiProviders("web-search");
+    if (!providers.length) return sendError(res, 503, "Web Search-এর Gemini Native Provider চালু নেই।");
+    let lastError;
+    for (const provider of providers) {
+      const t = Date.now();
+      try {
+        const result = await runGeminiGenerate(provider, [{ parts: [{ text: query }] }], [{ google_search: {} }]);
+        await logCapability("web-search", provider, "success", "GEMINI_WEB_SEARCH_OK", "Grounded web search completed.", Date.now() - t, req.user.uid);
+        res.set("Cache-Control", "no-store");
+        return res.json({ ok: true, answer: result.answer, grounding: result.grounding, provider: safeText(provider.name, 80), quota, durationMs: Date.now() - startedAt });
+      } catch (error) {
+        lastError = error;
+        const safe = safeProviderTestError(error);
+        await logCapability("web-search", provider, "error", safe.code, safe.message, Date.now() - t, req.user.uid, Number(error?.status || 0) || null);
+      }
+    }
+    const safe = safeProviderTestError(lastError || new Error("No search provider"));
+    return res.status(502).json({ ok: false, code: safe.code, error: "Grounded Web Search সম্পন্ন হয়নি। Gemini Model ও Google Search tool support যাচাই করো।" });
+  } catch (error) {
+    console.error("Grounded web search failed:", error.message);
+    return sendError(res, 500, "Web Search সম্পন্ন করা যায়নি।");
+  }
+});
+
+// URL CONTEXT browsing: Gemini processes a user-provided public URL without server-side fetching.
+app.post("/api/browse/url", requireUser, async (req, res) => {
+  const startedAt = Date.now();
+  if (!firebaseReady) return sendError(res, 503, "Web Browsing database প্রস্তুত নয়।");
+  try {
+    const rawUrl = safeText(req.body?.url, 2048);
+    let parsed;
+    try { parsed = new URL(rawUrl); } catch { return sendError(res, 400, "সঠিক Public HTTP/HTTPS URL দিতে হবে।"); }
+    if (!["http:", "https:"].includes(parsed.protocol) || parsed.username || parsed.password
+      || !parsed.hostname || ["localhost", "127.0.0.1", "::1"].includes(parsed.hostname.toLowerCase())
+      || /(^|\.)((local)|(internal))$/i.test(parsed.hostname)) {
+      return sendError(res, 400, "শুধু Public HTTP/HTTPS URL ব্যবহার করা যাবে।");
+    }
+    const task = safeText(req.body?.prompt, 2000) || "এই পেজের মূল বিষয়, গুরুত্বপূর্ণ তথ্য ও প্রাসঙ্গিক বিবরণ সংক্ষেপে দাও।";
+    const quota = await reserveMessage(req.user.uid, req.isAnonymous);
+    if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
+    const providers = await getEnabledGeminiProviders("web-browsing");
+    if (!providers.length) return sendError(res, 503, "Web Browsing-এর Gemini Native Provider চালু নেই।");
+    let lastError;
+    for (const provider of providers) {
+      const t = Date.now();
+      try {
+        const result = await runGeminiGenerate(provider, [{ parts: [{ text: task + "\nURL: " + parsed.toString() }] }], [{ url_context: {} }]);
+        await logCapability("web-browsing", provider, "success", "GEMINI_URL_CONTEXT_OK", "URL context completed.", Date.now() - t, req.user.uid);
+        res.set("Cache-Control", "no-store");
+        return res.json({ ok: true, answer: result.answer, grounding: result.grounding, provider: safeText(provider.name, 80), quota, durationMs: Date.now() - startedAt });
+      } catch (error) {
+        lastError = error;
+        const safe = safeProviderTestError(error);
+        await logCapability("web-browsing", provider, "error", safe.code, safe.message, Date.now() - t, req.user.uid, Number(error?.status || 0) || null);
+      }
+    }
+    const safe = safeProviderTestError(lastError || new Error("No URL context provider"));
+    return res.status(502).json({ ok: false, code: safe.code, error: "URL Browsing সম্পন্ন হয়নি। Gemini Model ও URL Context tool support যাচাই করো।" });
+  } catch (error) {
+    console.error("Web Browsing failed:", error.message);
+    return sendError(res, 500, "Web Browsing সম্পন্ন করা যায়নি।");
   }
 });
 
