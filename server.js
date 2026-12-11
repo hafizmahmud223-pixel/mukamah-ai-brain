@@ -1365,6 +1365,52 @@ async function writeUniversalAPIProviderLog(categoryId, entry) {
 }
 
 // Shared OpenAI-compatible capability helpers.
+async function getEnabledVisionProviders(categoryId) {
+  const snap = await db.collection("adminSettings").doc("apiProviders_" + categoryId).get();
+  const config = snap.exists ? snap.data() : {};
+  const providers = Array.isArray(config?.providers) ? config.providers : [];
+  const enabled = providers.filter(p => p?.enabled === true
+    && ["openai-compatible", "gemini-native"].includes(p?.protocol)
+    && p?.encryptedApiKey && p?.baseURL && p?.model);
+  const primaryId = safeText(config?.primaryProviderId, 64);
+  enabled.sort((a, b) => a.id === primaryId ? -1 : b.id === primaryId ? 1
+    : (Number(a.priority) || 0) - (Number(b.priority) || 0));
+  return enabled;
+}
+async function runVisionProvider(provider, imageData, mimeType, prompt) {
+  const apiKey = decryptProviderApiKey(provider.encryptedApiKey);
+  if (provider.protocol === "openai-compatible") {
+    const client = new OpenAI({ apiKey, baseURL: provider.baseURL, timeout: 30000, maxRetries: 0 });
+    const completion = await client.chat.completions.create({
+      model: provider.model,
+      messages: [{ role: "user", content: [
+        { type: "text", text: prompt },
+        { type: "image_url", image_url: { url: imageData } }
+      ] }],
+      max_tokens: 1200
+    });
+    return safeText(completion?.choices?.[0]?.message?.content, 12000);
+  }
+  if (provider.protocol === "gemini-native") {
+    const base = safeText(provider.baseURL, 500).replace(/\/$/, "");
+    const model = safeText(provider.model, 120).replace(/^models\//, "");
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 30000);
+    try {
+      const response = await fetch(base + "/models/" + encodeURIComponent(model) + ":generateContent?key=" + encodeURIComponent(apiKey), {
+        method: "POST", headers: { "Content-Type": "application/json" }, signal: controller.signal,
+        body: JSON.stringify({ contents: [{ parts: [
+          { text: prompt }, { inlineData: { mimeType, data: imageData.split(",")[1] } }
+        ] }], generationConfig: { maxOutputTokens: 1200 } })
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) { const error = new Error("Gemini Vision request failed"); error.status = response.status; throw error; }
+      return safeText(payload?.candidates?.[0]?.content?.parts?.map(part => part.text || "").join("\n"), 12000);
+    } finally { clearTimeout(timeout); }
+  }
+  throw new Error("Vision protocol is not supported");
+}
+
 async function getEnabledOpenAIProviders(categoryId) {
   const snap = await db.collection("adminSettings").doc("apiProviders_" + categoryId).get();
   const config = snap.exists ? snap.data() : {};
@@ -1717,49 +1763,14 @@ app.post("/api/vision/analyze", requireUser, async (req, res) => {
       return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
     }
 
-    const configSnap = await db.collection("adminSettings").doc("apiProviders_image-understanding").get();
-    const config = configSnap.exists ? configSnap.data() : {};
-    const configured = Array.isArray(config?.providers) ? config.providers : [];
-    const enabled = configured.filter(provider =>
-      provider?.enabled === true
-      && provider?.protocol === "openai-compatible"
-      && provider?.encryptedApiKey
-      && provider?.baseURL
-      && provider?.model
-    );
-    const primaryId = safeText(config?.primaryProviderId, 64);
-    enabled.sort((a, b) => {
-      if (a.id === primaryId) return -1;
-      if (b.id === primaryId) return 1;
-      return (Number(a.priority) || 0) - (Number(b.priority) || 0);
-    });
-    if (!enabled.length) {
-      return sendError(res, 503, "Image Understanding-এর জন্য OpenAI-compatible Vision Provider চালু ও সংরক্ষণ করা হয়নি।");
-    }
+    const enabled = await getEnabledVisionProviders("image-understanding");
+    if (!enabled.length) return sendError(res, 503, "Image Understanding-এর জন্য OpenAI-compatible অথবা Gemini Vision Provider চালু ও সংরক্ষণ করা হয়নি।");
 
     let lastError = null;
     for (const provider of enabled) {
       const providerStartedAt = Date.now();
       try {
-        const apiKey = decryptProviderApiKey(provider.encryptedApiKey);
-        const client = new OpenAI({
-          apiKey,
-          baseURL: provider.baseURL,
-          timeout: 30000,
-          maxRetries: 0
-        });
-        const completion = await client.chat.completions.create({
-          model: provider.model,
-          messages: [{
-            role: "user",
-            content: [
-              { type: "text", text: prompt },
-              { type: "image_url", image_url: { url: imageData } }
-            ]
-          }],
-          max_tokens: 1200
-        });
-        const answer = safeText(completion?.choices?.[0]?.message?.content, 12000);
+        const answer = await runVisionProvider(provider, imageData, match[1].toLowerCase(), prompt);
         if (!answer) throw new Error("Vision provider returned an empty answer");
         try {
           await writeUniversalAPIProviderLog("image-understanding", {
