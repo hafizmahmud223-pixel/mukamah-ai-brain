@@ -23,6 +23,13 @@ export const API_ADAPTERS = Object.freeze({
     probe: "GET /v1/models",
     note: "Anthropic Models endpoint connectivity is checked; Messages execution is not enabled yet."
   }),
+  "vertex-ai-service-account": Object.freeze({
+    id: "vertex-ai-service-account",
+    name: "Google Vertex AI Service Account",
+    status: "connectivity-only",
+    probe: "Google OAuth service-account token exchange",
+    note: "Paste service-account JSON in the API key field; supports Vertex Gemini Omni video and Lyria music generation."
+  }),
   "custom-rest": Object.freeze({
     id: "custom-rest",
     name: "Custom REST",
@@ -35,7 +42,7 @@ export const API_ADAPTERS = Object.freeze({
 const CATEGORY_ADAPTERS = Object.freeze({
   "image-generation": ["openai-compatible", "gemini-native", "custom-rest"],
   "image-understanding": ["openai-compatible", "gemini-native", "anthropic-messages", "custom-rest"],
-  "video-generation": ["custom-rest"],
+  "video-generation": ["vertex-ai-service-account", "custom-rest"],
   "video-understanding": ["gemini-native", "custom-rest"],
   "web-search": ["custom-rest"],
   "web-browsing": ["custom-rest"],
@@ -46,7 +53,7 @@ const CATEGORY_ADAPTERS = Object.freeze({
   "ocr": ["openai-compatible", "gemini-native", "custom-rest"],
   "translation": ["openai-compatible", "gemini-native", "anthropic-messages", "custom-rest"],
   "audio-understanding": ["openai-compatible", "gemini-native", "custom-rest"],
-  "music-generation": ["custom-rest"],
+  "music-generation": ["vertex-ai-service-account", "custom-rest"],
   "embeddings-vector": ["openai-compatible", "custom-rest"],
   "moderation": ["openai-compatible", "custom-rest"],
   "code-execution": ["custom-rest"]
@@ -59,12 +66,15 @@ function setCapabilityStatus(categoryId, id, adapter) {
     && ["image-understanding", "video-understanding", "web-search", "web-browsing", "pdf-document", "audio-understanding", "translation", "ocr"].includes(categoryId);
   const anthropicReady = id === "anthropic-messages"
     && ["image-understanding", "pdf-document", "translation"].includes(categoryId);
-  if (!openAIReady && !geminiReady && !anthropicReady) return adapter;
+  const vertexReady = id === "vertex-ai-service-account"
+    && ["video-generation", "music-generation"].includes(categoryId);
+  if (!openAIReady && !geminiReady && !anthropicReady && !vertexReady) return adapter;
   adapter.status = "available";
   const notes = {
     "image-understanding": "Image analysis endpoint available through OpenAI-compatible, Gemini native and Anthropic Messages protocols; selected model must support image input.",
     "image-generation": "Image generation endpoint available through OpenAI-compatible models that support image output.",
-    "video-generation": "Not enabled: provider-specific async operation and media storage adapter is still required.",
+    "video-generation": "Vertex AI Gemini Omni video generation endpoint available; service-account permissions and supported model required.",
+    "music-generation": "Vertex AI Lyria 2 music generation endpoint available; service-account permissions and supported model required.",
     "video-understanding": "Gemini native video understanding endpoint available; selected model and file MIME type must be supported.",
     "web-search": "Gemini native grounded search endpoint available; model must support Google Search tool.",
     "web-browsing": "Gemini native URL context endpoint available; model must support URL Context tool.",
