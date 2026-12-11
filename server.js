@@ -1125,7 +1125,7 @@ function publicUniversalAPIProvider(provider, index, categoryId = "") {
     enabled: provider.enabled === true,
     priority: Number.isInteger(provider.priority) ? provider.priority : index,
     hasApiKey: Boolean(provider.encryptedApiKey),
-    connectionTestSupported: ["openai-compatible", "gemini-native", "anthropic-messages"].includes(provider.protocol),
+    connectionTestSupported: ["openai-compatible", "gemini-native", "anthropic-messages", "vertex-ai-service-account"].includes(provider.protocol),
     executionStatus: (
       ["image-understanding", "image-generation", "speech-to-text", "text-to-speech", "translation", "embeddings-vector", "moderation", "ocr"].includes(categoryId)
       && provider.protocol === "openai-compatible"
@@ -1305,6 +1305,10 @@ async function probeUniversalAPIProvider(provider, apiKey) {
   try {
     let endpoint;
     const headers = { Accept: "application/json" };
+    if (provider.protocol === "vertex-ai-service-account") {
+      await getVertexAccessToken({ ...provider, encryptedApiKey: encryptProviderApiKey(apiKey) });
+      return { message: "Vertex AI service-account OAuth authentication সফল হয়েছে।" };
+    }
     if (provider.protocol === "openai-compatible") {
       const client = new OpenAI({
         apiKey,
@@ -1405,6 +1409,66 @@ async function runGeminiGenerate(provider, contents, tools = undefined) {
     clearTimeout(timeout);
   }
 }
+function base64UrlJson(value) {
+  return Buffer.from(JSON.stringify(value)).toString("base64url");
+}
+async function getVertexAccessToken(provider) {
+  const credentials = JSON.parse(decryptProviderApiKey(provider.encryptedApiKey));
+  if (!credentials?.client_email || !credentials?.private_key) {
+    throw new Error("Vertex provider credential must be a service-account JSON key");
+  }
+  const now = Math.floor(Date.now() / 1000);
+  const header = base64UrlJson({ alg: "RS256", typ: "JWT" });
+  const claim = base64UrlJson({
+    iss: credentials.client_email,
+    scope: "https://www.googleapis.com/auth/cloud-platform",
+    aud: credentials.token_uri || "https://oauth2.googleapis.com/token",
+    iat: now,
+    exp: now + 3600
+  });
+  const unsigned = header + "." + claim;
+  const signer = crypto.createSign("RSA-SHA256");
+  signer.update(unsigned);
+  signer.end();
+  const assertion = unsigned + "." + signer.sign(credentials.private_key, "base64url");
+  const tokenResponse = await fetch(credentials.token_uri || "https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+      assertion
+    }),
+    signal: AbortSignal.timeout(20000)
+  });
+  const tokenPayload = await tokenResponse.json().catch(() => ({}));
+  if (!tokenResponse.ok || !tokenPayload.access_token) {
+    const error = new Error("Vertex service-account authentication failed");
+    error.status = tokenResponse.status;
+    throw error;
+  }
+  return tokenPayload.access_token;
+}
+function validateVertexEndpoint(value, expectedSuffix) {
+  const endpoint = new URL(value);
+  if (endpoint.protocol !== "https:" || endpoint.username || endpoint.password
+    || !(endpoint.hostname === "aiplatform.googleapis.com" || endpoint.hostname.endsWith("-aiplatform.googleapis.com"))
+    || !endpoint.pathname.endsWith(expectedSuffix)) {
+    throw new Error("Vertex AI provider URL must use a Google aiplatform.googleapis.com endpoint");
+  }
+  return endpoint;
+}
+async function getEnabledVertexProviders(categoryId) {
+  const snap = await db.collection("adminSettings").doc("apiProviders_" + categoryId).get();
+  const config = snap.exists ? snap.data() : {};
+  const providers = Array.isArray(config?.providers) ? config.providers : [];
+  const enabled = providers.filter(p => p?.enabled === true && p?.protocol === "vertex-ai-service-account"
+    && p?.encryptedApiKey && p?.baseURL && p?.model);
+  const primaryId = safeText(config?.primaryProviderId, 64);
+  enabled.sort((a, b) => a.id === primaryId ? -1 : b.id === primaryId ? 1
+    : (Number(a.priority) || 0) - (Number(b.priority) || 0));
+  return enabled;
+}
+
 async function getEnabledAnthropicProviders(categoryId) {
   const snap = await db.collection("adminSettings").doc("apiProviders_" + categoryId).get();
   const config = snap.exists ? snap.data() : {};
@@ -1780,70 +1844,8 @@ app.post("/api/capabilities/:categoryId/execute", requireUser, async (req, res) 
 });
 
 // GEMINI OMNI VIDEO GENERATION and LYRIA MUSIC GENERATION via Interactions API.
-async function callGeminiInteraction(provider, payload, timeoutMs = 180000) {
-  const apiKey = decryptProviderApiKey(provider.encryptedApiKey);
-  const base = safeText(provider.baseURL, 500).replace(/\/$/, "");
-  if (!/^https:\/\/generativelanguage\.googleapis\.com(?:\/v1beta)?$/i.test(base)) {
-    throw new Error("Gemini Interactions requires the official Generative Language API base URL");
-  }
-  const endpoint = base.endsWith("/v1beta") ? base + "/interactions" : base + "/v1beta/interactions";
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const response = await fetch(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
-      signal: controller.signal,
-      body: JSON.stringify(payload)
-    });
-    const result = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      const error = new Error("Gemini Interactions request failed");
-      error.status = response.status;
-      throw error;
-    }
-    return result;
-  } finally { clearTimeout(timeout); }
-}
-async function downloadGeminiVideo(provider, interaction) {
-  const apiKey = decryptProviderApiKey(provider.encryptedApiKey);
-  const output = interaction?.output_video || interaction?.steps?.flatMap(step => step?.content || []).find(item => item?.type === "video");
-  if (typeof output?.data === "string") {
-    const bytes = Buffer.from(output.data, "base64");
-    if (bytes.length && bytes.length <= 20 * 1024 * 1024) return bytes;
-    throw new Error("Generated video exceeds the 20 MB response limit");
-  }
-  const uri = typeof output?.uri === "string" ? output.uri : "";
-  if (!uri) throw new Error("Gemini returned no video output");
-  const parsed = new URL(uri);
-  if (parsed.hostname !== "generativelanguage.googleapis.com" || parsed.protocol !== "https:") {
-    throw new Error("Unexpected Gemini video URI");
-  }
-  const fileId = parsed.pathname.match(/\/files\/([A-Za-z0-9_-]+)/)?.[1];
-  if (!fileId) throw new Error("Invalid Gemini video file reference");
-  const base = safeText(provider.baseURL, 500).replace(/\/$/, "");
-  const apiRoot = base.endsWith("/v1beta") ? base : base + "/v1beta";
-  for (let attempt = 0; attempt < 24; attempt++) {
-    const infoResponse = await fetch(apiRoot + "/files/" + encodeURIComponent(fileId), {
-      headers: { "x-goog-api-key": apiKey }, signal: AbortSignal.timeout(15000)
-    });
-    const info = await infoResponse.json().catch(() => ({}));
-    if (!infoResponse.ok) { const error = new Error("Gemini video file status request failed"); error.status = infoResponse.status; throw error; }
-    if (info.state === "FAILED") throw new Error("Gemini video generation failed");
-    if (info.state === "ACTIVE") {
-      const download = await fetch(apiRoot + "/files/" + encodeURIComponent(fileId) + ":download?alt=media", {
-        headers: { "x-goog-api-key": apiKey }, signal: AbortSignal.timeout(60000)
-      });
-      if (!download.ok) { const error = new Error("Gemini video download failed"); error.status = download.status; throw error; }
-      const bytes = Buffer.from(await download.arrayBuffer());
-      if (!bytes.length || bytes.length > 20 * 1024 * 1024) throw new Error("Generated video is empty or exceeds 20 MB");
-      return bytes;
-    }
-    await new Promise(resolve => setTimeout(resolve, 5000));
-  }
-  throw new Error("Gemini video file is still processing; try again later");
-}
 
+// VERTEX AI VIDEO GENERATION (Gemini Omni) and MUSIC GENERATION (Lyria).
 app.post("/api/video/generate", requireUser, async (req, res) => {
   const startedAt = Date.now();
   if (!firebaseReady) return sendError(res, 503, "Video Generation database প্রস্তুত নয়।");
@@ -1851,42 +1853,52 @@ app.post("/api/video/generate", requireUser, async (req, res) => {
     const prompt = safeText(req.body?.prompt, 3000);
     if (!prompt) return sendError(res, 400, "ভিডিও তৈরির জন্য Prompt দিতে হবে।");
     const aspectRatio = ["9:16", "16:9"].includes(req.body?.aspectRatio) ? req.body.aspectRatio : "16:9";
+    const duration = ["3s", "4s", "5s", "6s", "8s", "10s", "12s", "15s"].includes(req.body?.duration) ? req.body.duration : "5s";
     const image = req.body?.imageData ? validBase64Payload(req.body.imageData, 1024 * 1024) : null;
     if (req.body?.imageData && (!image || !["image/jpeg", "image/png", "image/webp"].includes(image.mimeType))) {
       return sendError(res, 400, "Reference image অবশ্যই JPEG, PNG অথবা WEBP হতে হবে (সর্বোচ্চ ১ MB)।");
     }
     const quota = await reserveMessage(req.user.uid, req.isAnonymous);
     if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
-    const providers = await getEnabledGeminiProviders("video-generation");
-    if (!providers.length) return sendError(res, 503, "Video Generation-এর Gemini Native Provider চালু নেই।");
-    const input = image
-      ? [{ type: "image", mime_type: image.mimeType, data: image.buffer.toString("base64") }, { type: "text", text: prompt }]
-      : prompt;
+    const providers = await getEnabledVertexProviders("video-generation");
+    if (!providers.length) return sendError(res, 503, "Video Generation-এর Vertex AI Service Account Provider চালু নেই।");
     let lastError;
     for (const provider of providers) {
       const t = Date.now();
       try {
-        const interaction = await callGeminiInteraction(provider, {
-          model: provider.model, input,
-          response_format: { type: "video", delivery: "uri", aspect_ratio: aspectRatio }
+        const endpoint = validateVertexEndpoint(provider.baseURL, "/interactions");
+        const token = await getVertexAccessToken(provider);
+        const input = image
+          ? [{ type: "image", mime_type: image.mimeType, data: image.buffer.toString("base64") }, { type: "text", text: prompt }]
+          : [{ type: "text", text: prompt }];
+        const response = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
+          body: JSON.stringify({
+            model: provider.model, store: false, input,
+            response_format: [{ type: "video", delivery: "inline", aspect_ratio: aspectRatio, duration, resolution: "720p" }]
+          }),
+          signal: AbortSignal.timeout(240000)
         });
-        const bytes = await downloadGeminiVideo(provider, interaction);
-        await logCapability("video-generation", provider, "success", "GEMINI_VIDEO_GENERATED", "Video generated.", Date.now() - t, req.user.uid);
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) { const error = new Error("Vertex video generation failed"); error.status = response.status; throw error; }
+        const video = payload?.steps?.flatMap(step => step?.content || []).find(item => item?.type === "video" && typeof item.data === "string");
+        if (!video?.data) throw new Error("Vertex returned no inline video; configure a supported inline response.");
+        const bytes = Buffer.from(video.data, "base64");
+        if (!bytes.length || bytes.length > 16 * 1024 * 1024) throw new Error("Generated video exceeds the 16 MB response limit");
+        await logCapability("video-generation", provider, "success", "VERTEX_VIDEO_GENERATED", "Video generated.", Date.now() - t, req.user.uid);
         res.set("Cache-Control", "no-store");
-        return res.json({
-          ok: true, videoData: "data:video/mp4;base64," + bytes.toString("base64"),
-          mimeType: "video/mp4", provider: safeText(provider.name, 80), quota, durationMs: Date.now() - startedAt
-        });
+        return res.json({ ok: true, videoData: "data:video/mp4;base64," + bytes.toString("base64"), mimeType: "video/mp4", provider: safeText(provider.name, 80), quota, durationMs: Date.now() - startedAt });
       } catch (error) {
         lastError = error;
         const safe = safeProviderTestError(error);
         await logCapability("video-generation", provider, "error", safe.code, safe.message, Date.now() - t, req.user.uid, Number(error?.status || 0) || null);
       }
     }
-    const safe = safeProviderTestError(lastError || new Error("No Gemini video provider"));
-    return res.status(502).json({ ok: false, code: safe.code, error: "ভিডিও তৈরি করা যায়নি। Gemini Omni model access, billing ও provider permissions যাচাই করো।" });
+    const safe = safeProviderTestError(lastError || new Error("No Vertex video provider"));
+    return res.status(502).json({ ok: false, code: safe.code, error: "ভিডিও তৈরি করা যায়নি। Vertex AI project, service-account permissions ও Gemini Omni model access যাচাই করো।" });
   } catch (error) {
-    console.error("Video generation failed:", error.message);
+    console.error("Vertex video generation failed:", error.message);
     return sendError(res, 500, "ভিডিও তৈরি করা যায়নি।");
   }
 });
@@ -1895,47 +1907,48 @@ app.post("/api/music/generate", requireUser, async (req, res) => {
   const startedAt = Date.now();
   if (!firebaseReady) return sendError(res, 503, "Music Generation database প্রস্তুত নয়।");
   try {
-    const prompt = safeText(req.body?.prompt, 3000);
+    const prompt = safeText(req.body?.prompt, 2000);
     if (!prompt) return sendError(res, 400, "Music তৈরির জন্য Prompt দিতে হবে।");
+    const negativePrompt = safeText(req.body?.negativePrompt, 1000);
     const quota = await reserveMessage(req.user.uid, req.isAnonymous);
     if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
-    const providers = await getEnabledGeminiProviders("music-generation");
-    if (!providers.length) return sendError(res, 503, "Music Generation-এর Gemini Native Provider চালু নেই।");
+    const providers = await getEnabledVertexProviders("music-generation");
+    if (!providers.length) return sendError(res, 503, "Music Generation-এর Vertex AI Service Account Provider চালু নেই।");
     let lastError;
     for (const provider of providers) {
       const t = Date.now();
       try {
-        const interaction = await callGeminiInteraction(provider, { model: provider.model, input: prompt }, 120000);
-        let audioData = interaction?.output_audio?.data;
-        let lyrics = interaction?.output_text || "";
-        if (!audioData) {
-          for (const step of interaction?.steps || []) {
-            if (step?.type !== "model_output") continue;
-            for (const item of step.content || []) {
-              if (item?.type === "audio" && typeof item.data === "string") audioData = item.data;
-              if (item?.type === "text" && typeof item.text === "string") lyrics += (lyrics ? "\n" : "") + item.text;
-            }
-          }
-        }
-        if (typeof audioData !== "string") throw new Error("Gemini returned no music audio");
-        const bytes = Buffer.from(audioData, "base64");
-        if (!bytes.length || bytes.length > 12 * 1024 * 1024) throw new Error("Generated audio is empty or exceeds 12 MB");
-        await logCapability("music-generation", provider, "success", "GEMINI_MUSIC_GENERATED", "Music generated.", Date.now() - t, req.user.uid);
-        res.set("Cache-Control", "no-store");
-        return res.json({
-          ok: true, audioData: "data:audio/mpeg;base64," + bytes.toString("base64"),
-          lyrics: safeText(lyrics, 12000), provider: safeText(provider.name, 80), quota, durationMs: Date.now() - startedAt
+        const endpoint = validateVertexEndpoint(provider.baseURL, "/models");
+        const token = await getVertexAccessToken(provider);
+        const response = await fetch(endpoint.toString().replace(/\/$/, "") + "/" + encodeURIComponent(provider.model) + ":predict", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
+          body: JSON.stringify({
+            instances: [{ prompt, ...(negativePrompt ? { negative_prompt: negativePrompt } : {}) }],
+            parameters: { sample_count: 1 }
+          }),
+          signal: AbortSignal.timeout(120000)
         });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) { const error = new Error("Vertex Lyria generation failed"); error.status = response.status; throw error; }
+        const audio = payload?.predictions?.[0]?.audioContent;
+        const mimeType = payload?.predictions?.[0]?.mimeType || "audio/wav";
+        if (typeof audio !== "string" || mimeType !== "audio/wav") throw new Error("Vertex Lyria returned no WAV audio");
+        const bytes = Buffer.from(audio, "base64");
+        if (!bytes.length || bytes.length > 12 * 1024 * 1024) throw new Error("Generated audio is empty or exceeds 12 MB");
+        await logCapability("music-generation", provider, "success", "VERTEX_MUSIC_GENERATED", "Music generated.", Date.now() - t, req.user.uid);
+        res.set("Cache-Control", "no-store");
+        return res.json({ ok: true, audioData: "data:audio/wav;base64," + bytes.toString("base64"), mimeType: "audio/wav", provider: safeText(provider.name, 80), quota, durationMs: Date.now() - startedAt });
       } catch (error) {
         lastError = error;
         const safe = safeProviderTestError(error);
         await logCapability("music-generation", provider, "error", safe.code, safe.message, Date.now() - t, req.user.uid, Number(error?.status || 0) || null);
       }
     }
-    const safe = safeProviderTestError(lastError || new Error("No Gemini music provider"));
-    return res.status(502).json({ ok: false, code: safe.code, error: "Music তৈরি করা যায়নি। Lyria model access ও billing যাচাই করো।" });
+    const safe = safeProviderTestError(lastError || new Error("No Vertex music provider"));
+    return res.status(502).json({ ok: false, code: safe.code, error: "Music তৈরি করা যায়নি। Vertex AI project, service-account permissions ও Lyria model access যাচাই করো।" });
   } catch (error) {
-    console.error("Music generation failed:", error.message);
+    console.error("Vertex music generation failed:", error.message);
     return sendError(res, 500, "Music তৈরি করা যায়নি।");
   }
 });
