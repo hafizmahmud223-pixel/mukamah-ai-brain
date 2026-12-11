@@ -1136,8 +1136,8 @@ function publicUniversalAPIProvider(provider, index, categoryId = "") {
       && provider.protocol === "openai-compatible"
     ) || (["image-understanding", "video-understanding", "web-search", "web-browsing", "pdf-document", "audio-understanding", "translation"].includes(categoryId)
       && provider.protocol === "gemini-native")
-      || (["video-generation", "music-generation"].includes(categoryId)
-        && provider.protocol === "vertex-ai-service-account")
+      || (categoryId === "music-generation"
+        && provider.protocol === "vertex-ai-service-account" && provider.model === "lyria-002")
       ? "available"
       : adapter?.status === "connectivity-only"
         ? "not-executable"
@@ -2051,6 +2051,7 @@ app.post("/api/voice/session", requireUser, async (req, res) => {
 app.post("/api/video/generate", requireUser, async (req, res) => {
   const startedAt = Date.now();
   if (!firebaseReady) return sendError(res, 503, "Video Generation database প্রস্তুত নয়।");
+  return sendError(res, 501, "Veo Video Generation এখনো সম্পূর্ণ নয়: Cloud Storage output ও long-running operation polling যুক্ত না হওয়া পর্যন্ত এটি চালু করা হবে না।");
   try {
     const prompt = safeText(req.body?.prompt, 3000);
     if (!prompt) return sendError(res, 400, "ভিডিও তৈরির জন্য Prompt দিতে হবে।");
@@ -2115,7 +2116,7 @@ app.post("/api/music/generate", requireUser, async (req, res) => {
     const negativePrompt = safeText(req.body?.negativePrompt, 1000);
     const quota = await reserveMessage(req.user.uid, req.isAnonymous);
     if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
-    const providers = await getEnabledVertexProviders("music-generation");
+    const providers = (await getEnabledVertexProviders("music-generation")).filter(provider => provider.model === "lyria-002" && new URL(provider.baseURL).pathname.endsWith("/models"));
     if (!providers.length) return sendError(res, 503, "Music Generation-এর Vertex AI Service Account Provider চালু নেই।");
     let lastError;
     for (const provider of providers) {
