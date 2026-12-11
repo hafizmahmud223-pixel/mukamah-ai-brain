@@ -13,6 +13,7 @@ import { parsePdfDocumentData, validatePdfText } from "./pdf-document-adapter.js
 import { parseOCRImageData, extractOCROpenAIText, extractOCRGeminiText } from "./ocr-adapter.js";
 import { normalizeTranslationInput, normalizeTranslationTarget, buildTranslationPrompt, extractTranslationText } from "./translation-adapter.js";
 import { normalizeEmbeddingInput, extractEmbeddingResult } from "./embedding-adapter.js";
+import { normalizeModerationInput, extractModerationResult } from "./moderation-adapter.js";
 const categories=["image-generation","image-understanding","video-generation","video-understanding","web-search","web-browsing","speech-to-text","text-to-speech","realtime-voice","pdf-document","ocr","translation","audio-understanding","music-generation","embeddings-vector","moderation","code-execution"];
 test("registry exposes all 17 non-chat capability categories",()=>assert.deepEqual(getAPIAdapterCatalog().map(x=>x.categoryId),categories));
 test("implemented adapters are available for supported category pairs",()=>{
@@ -360,4 +361,24 @@ test("Embedding adapter validates finite, dimension-consistent provider vectors"
  assert.throws(()=>extractEmbeddingResult({data:[{embedding:[1,2]},{embedding:[3]}]},2));
  assert.throws(()=>extractEmbeddingResult({data:[{embedding:[1,NaN]}]},1));
  assert.throws(()=>extractEmbeddingResult({data:[]},1));
+});
+
+
+test("Moderation input accepts bounded text and batches",()=>{
+ assert.equal(normalizeModerationInput("  hello  "),"hello");
+ assert.deepEqual(normalizeModerationInput([" one ","two"]),["one","two"]);
+ assert.throws(()=>normalizeModerationInput(""));
+ assert.throws(()=>normalizeModerationInput(["ok",""]));
+ assert.throws(()=>normalizeModerationInput(Array(17).fill("x")));
+ assert.throws(()=>normalizeModerationInput("x".repeat(12001)));
+});
+test("Moderation results strictly validate flags, categories and score ranges",()=>{
+ const result=extractModerationResult({results:[{flagged:true,categories:{harassment:true,spam:false},category_scores:{harassment:0.91,spam:0}}]},1);
+ assert.deepEqual(result,{flagged:true,categories:{harassment:true,spam:false},categoryScores:{harassment:0.91,spam:0}});
+ const batch=extractModerationResult({results:[{flagged:false,categories:{},category_scores:{}},{flagged:true,categories:{violence:true},category_scores:{violence:1}}]},2);
+ assert.equal(batch.results.length,2);
+ assert.throws(()=>extractModerationResult({results:[{flagged:"yes",categories:{},category_scores:{}}]},1));
+ assert.throws(()=>extractModerationResult({results:[{flagged:false,categories:{spam:"yes"},category_scores:{}}]},1));
+ assert.throws(()=>extractModerationResult({results:[{flagged:false,categories:{},category_scores:{spam:1.2}}]},1));
+ assert.throws(()=>extractModerationResult({results:[]},1));
 });

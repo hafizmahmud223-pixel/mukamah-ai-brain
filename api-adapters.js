@@ -41,7 +41,7 @@ const NOTES = {
   "text-to-speech":"Speech generation through supported audio-output models.",
   "translation":"Translation execution available through configured providers.",
   "embeddings-vector":"Embedding generation; vector response is validated.",
-  "moderation":"Moderation response is normalized and validated.",
+  "moderation":"Moderation inputs are bounded and provider category scores are normalized and range-checked.",
   "code-execution":"Piston isolated code execution; authorized runner required.",
   "ocr":"OCR extraction through supported vision models."
 };

@@ -17,6 +17,7 @@ import { parsePdfDocumentData as parsePdfDocumentDataStrict, validatePdfText } f
 import { parseOCRImageData, extractOCROpenAIText, extractOCRGeminiText } from "./ocr-adapter.js";
 import { normalizeTranslationInput, normalizeTranslationTarget, buildTranslationPrompt, extractTranslationText } from "./translation-adapter.js";
 import { normalizeEmbeddingInput, extractEmbeddingResult } from "./embedding-adapter.js";
+import { normalizeModerationInput, extractModerationResult } from "./moderation-adapter.js";
 
 dotenv.config();
 
@@ -1885,7 +1886,7 @@ app.post("/api/capabilities/:categoryId/execute", requireUser, requireEnabledAPI
   if (!supported.has(categoryId)) return sendError(res, 404, "এই Category-র Execution Adapter এখনো চালু নয়।");
   if (!firebaseReady) return sendError(res, 503, "Capability database প্রস্তুত নয়।");
   try {
-    const input = categoryId === "translation" ? normalizeTranslationInput(req.body?.text) : categoryId === "embeddings-vector" ? normalizeEmbeddingInput(req.body?.input ?? req.body?.text) : safeText(req.body?.text, 12000);
+    const input = categoryId === "translation" ? normalizeTranslationInput(req.body?.text) : categoryId === "embeddings-vector" ? normalizeEmbeddingInput(req.body?.input ?? req.body?.text) : normalizeModerationInput(req.body?.input ?? req.body?.text);
     if (!input) return sendError(res, 400, "Text দিতে হবে।");
     const quota = await reserveMessage(req.user.uid, req.isAnonymous);
     if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
@@ -1938,9 +1939,7 @@ app.post("/api/capabilities/:categoryId/execute", requireUser, requireEnabledAPI
           output = extractEmbeddingResult(result, Array.isArray(input) ? input.length : 1);
         } else {
           const result = await client.moderations.create({ model: provider.model, input });
-          const item = result?.results?.[0];
-          if (!item) throw new Error("Invalid moderation result");
-          output = { flagged: item.flagged === true, categories: item.categories || {}, categoryScores: item.category_scores || {} };
+          output = extractModerationResult(result, Array.isArray(input) ? input.length : 1);
           }
         }
         if (categoryId === "translation") output = extractTranslationText(output);
