@@ -64,7 +64,8 @@ function setCapabilityStatus(categoryId, id, adapter) {
     "text-to-speech": "Speech generation endpoint available; selected model must support audio output.",
     "translation": "Text translation endpoint available through chat completions.",
     "embeddings-vector": "Embedding endpoint available; selected model must support embeddings.",
-    "moderation": "Moderation endpoint available; selected model/provider must expose the Moderations API."
+    "moderation": "Moderation endpoint available; selected model/provider must expose the Moderations API.",
+    "ocr": "OCR extraction endpoint available; selected model must support image input."
   };
   adapter.note = notes[categoryId];
   return adapter;
