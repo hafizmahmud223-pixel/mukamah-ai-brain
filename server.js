@@ -967,6 +967,120 @@ const OWNER_SETTING_LIMITS = Object.freeze({
   brandDescription: 600,
   studentEligibility: 1200
 });
+// OWNER UNIVERSAL API CATEGORY REGISTRY.
+// Category metadata is stored separately from provider credentials.
+// Chat & Text remains linked to the existing AI Provider Manager.
+const DEFAULT_API_CATEGORIES = [
+  { id: "chat-text", name: "Chat & Text AI", description: "বিদ্যমান AI Provider Manager-এর সঙ্গে সংযুক্ত", enabled: true, systemManaged: true },
+  { id: "image-generation", name: "Image Generation", description: "ছবি তৈরি করার API", enabled: true },
+  { id: "image-understanding", name: "Image Understanding / Vision", description: "ছবি বিশ্লেষণ ও বোঝার API", enabled: true },
+  { id: "video-generation", name: "Video Generation", description: "ভিডিও তৈরি করার API", enabled: true },
+  { id: "video-understanding", name: "Video Understanding", description: "ভিডিও বিশ্লেষণের API", enabled: true },
+  { id: "web-search", name: "Web Search", description: "ওয়েবে তথ্য খোঁজার API", enabled: true },
+  { id: "web-browsing", name: "Web Browsing", description: "ওয়েব পেজ পড়া ও বিশ্লেষণের API", enabled: true },
+  { id: "speech-to-text", name: "Speech-to-Text", description: "কথাকে লেখায় রূপান্তর", enabled: true },
+  { id: "text-to-speech", name: "Text-to-Speech", description: "লেখাকে কণ্ঠে রূপান্তর", enabled: true },
+  { id: "realtime-voice", name: "Real-time Voice AI", description: "রিয়েল-টাইম ভয়েস কথোপকথন", enabled: true },
+  { id: "pdf-document", name: "PDF & Document AI", description: "PDF ও ডকুমেন্ট বিশ্লেষণ", enabled: true },
+  { id: "ocr", name: "OCR", description: "ছবি থেকে লেখা শনাক্ত", enabled: true },
+  { id: "translation", name: "Translation AI", description: "ভাষা অনুবাদের API", enabled: true },
+  { id: "audio-understanding", name: "Audio Understanding", description: "অডিও বিশ্লেষণের API", enabled: true },
+  { id: "music-generation", name: "Music Generation", description: "সঙ্গীত তৈরির API", enabled: true },
+  { id: "embeddings-vector", name: "Embeddings & Vector Search", description: "Embedding ও vector search", enabled: true },
+  { id: "moderation", name: "Moderation API", description: "কনটেন্ট নিরাপত্তা যাচাই", enabled: true },
+  { id: "code-execution", name: "Code Execution", description: "নিরাপদ code execution service", enabled: true }
+].map((category, index) => ({ ...category, sortOrder: index }));
+
+function publicAPICategory(category, index) {
+  return {
+    id: category.id,
+    name: category.name,
+    description: category.description || "",
+    enabled: category.enabled !== false,
+    sortOrder: Number.isInteger(category.sortOrder) ? category.sortOrder : index,
+    ...(category.systemManaged === true ? { systemManaged: true } : {})
+  };
+}
+
+app.get("/api/admin/api-categories", requireUser, requireOwner, async (_req, res) => {
+  try {
+    if (!firebaseReady) return sendError(res, 503, "API Category Registry-এর database প্রস্তুত নয়।");
+    const snap = await db.collection("adminSettings").doc("apiCategories").get();
+    const saved = snap.exists && Array.isArray(snap.data()?.categories)
+      ? snap.data().categories
+      : DEFAULT_API_CATEGORIES;
+    const categories = saved
+      .map((category, index) => publicAPICategory(category, index))
+      .sort((a, b) => a.sortOrder - b.sortOrder);
+    res.set("Cache-Control", "no-store");
+    return res.json({ ok: true, categories, source: snap.exists ? "firestore" : "defaults" });
+  } catch (error) {
+    console.error("Admin API categories read:", error.message);
+    return sendError(res, 500, "API Category তালিকা লোড করা যায়নি।");
+  }
+});
+
+app.put("/api/admin/api-categories", requireUser, requireOwner, async (req, res) => {
+  try {
+    if (!firebaseReady) return sendError(res, 503, "API Category Registry-এর database প্রস্তুত নয়।");
+    const input = req.body || {};
+    if (!Array.isArray(input.categories)) return sendError(res, 400, "API Category তালিকা সঠিক নয়।");
+
+    const ref = db.collection("adminSettings").doc("apiCategories");
+    const existingSnap = await ref.get();
+    const existing = existingSnap.exists && Array.isArray(existingSnap.data()?.categories)
+      ? existingSnap.data().categories
+      : DEFAULT_API_CATEGORIES;
+    const existingById = new Map(existing.map(category => [category.id, category]));
+    const seen = new Set();
+    const categories = [];
+
+    for (let index = 0; index < input.categories.length; index++) {
+      const item = input.categories[index];
+      const id = safeText(item?.id, 64);
+      const name = safeText(item?.name, 80);
+      const description = safeText(item?.description, 240);
+      if (!/^[a-zA-Z0-9_-]{1,64}$/.test(id) || seen.has(id)) {
+        return sendError(res, 400, "প্রতিটি Category ID আলাদা এবং সঠিক হতে হবে।");
+      }
+      if (!name || typeof item.enabled !== "boolean") {
+        return sendError(res, 400, "প্রতিটি Category-এর নাম ও Enabled অবস্থা দিতে হবে।");
+      }
+      const previous = existingById.get(id);
+      if (previous?.systemManaged === true && item.delete === true) {
+        return sendError(res, 400, "বিদ্যমান Chat & Text AI Category মুছে ফেলা যাবে না; এটি AI Provider Manager-এর সঙ্গে যুক্ত।");
+      }
+      seen.add(id);
+      categories.push({
+        id,
+        name,
+        description,
+        enabled: item.enabled,
+        sortOrder: index,
+        ...(previous?.systemManaged === true ? { systemManaged: true } : {})
+      });
+    }
+
+    // Keep the existing Chat & Text entry so chat provider configuration is never orphaned.
+    const chatCategory = existingById.get("chat-text") || DEFAULT_API_CATEGORIES[0];
+    if (!seen.has("chat-text")) {
+      categories.unshift(publicAPICategory(chatCategory, 0));
+      categories.forEach((category, index) => { category.sortOrder = index; });
+    }
+
+    await ref.set({
+      categories,
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedBy: req.user.uid
+    });
+    res.set("Cache-Control", "no-store");
+    return res.json({ ok: true, categories });
+  } catch (error) {
+    console.error("Admin API categories write:", error.message);
+    return sendError(res, 500, "API Category তালিকা সংরক্ষণ করা যায়নি।");
+  }
+});
+
 // OWNER AI PROVIDERS: API KEYS ARE ENCRYPTED AT REST AND NEVER RETURNED.
 function publicAIProvider(provider) {
   return {
