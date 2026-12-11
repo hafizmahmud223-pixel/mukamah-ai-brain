@@ -267,7 +267,7 @@ test("OCR adapter normalizes OpenAI and Gemini text and rejects empty responses"
 
 
 test("Translation adapter normalizes input and safely bounds target language",()=>{
- assert.equal(normalizeTranslationInput("  Hello"+String.fromCharCode(13,10)+"world  "),"Hello\\nworld");
+ assert.equal(normalizeTranslationInput("  Hello"+String.fromCharCode(13,10)+"world  "),"Hello"+String.fromCharCode(10)+"world");
  assert.equal(normalizeTranslationInput("a"+String.fromCharCode(0)+"b"),"ab");
  assert.equal(normalizeTranslationInput("x".repeat(15000)).length,12000);
  assert.equal(normalizeTranslationInput(null),"");
@@ -282,7 +282,7 @@ test("Translation adapter builds safe prompts and extracts provider formats",()=
  assert.match(prompt,/Do not summarize/);
  assert.equal(extractTranslationText("  Bonjour  "),"Bonjour");
  assert.equal(extractTranslationText({choices:[{message:{content:" Hola "}}]}),"Hola");
- assert.equal(extractTranslationText([{type:"text",text:"Line 1"},{type:"text",text:"Line 2"}]),"Line 1\\nLine 2");
+ assert.equal(extractTranslationText([{type:"text",text:"Line 1"},{type:"text",text:"Line 2"}]),"Line 1"+String.fromCharCode(10)+"Line 2");
  assert.equal(extractTranslationText({output_text:"Translated"}),"Translated");
  assert.throws(()=>extractTranslationText(""));
  assert.throws(()=>extractTranslationText({choices:[]}));
