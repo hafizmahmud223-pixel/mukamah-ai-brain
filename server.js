@@ -1138,6 +1138,10 @@ function publicUniversalAPIProvider(provider, index, categoryId = "") {
       && provider.protocol === "gemini-native")
       || (categoryId === "music-generation"
         && provider.protocol === "vertex-ai-service-account" && provider.model === "lyria-002")
+      || (categoryId === "video-generation"
+        && provider.protocol === "vertex-ai-service-account"
+        && ["veo-3.1-generate-001", "veo-3.1-fast-generate-001"].includes(provider.model)
+        && new URL(provider.baseURL).pathname.endsWith("/models"))
       ? "available"
       : adapter?.status === "connectivity-only"
         ? "not-executable"
@@ -2055,45 +2059,42 @@ app.post("/api/video/generate", requireUser, async (req, res) => {
     const prompt = safeText(req.body?.prompt, 3000);
     if (!prompt) return sendError(res, 400, "ভিডিও তৈরির জন্য Prompt দিতে হবে।");
     const aspectRatio = ["9:16", "16:9"].includes(req.body?.aspectRatio) ? req.body.aspectRatio : "16:9";
-    const duration = ["3s", "4s", "5s", "6s", "8s", "10s", "12s", "15s"].includes(req.body?.duration) ? req.body.duration : "5s";
-    const image = req.body?.imageData ? validBase64Payload(req.body.imageData, 1024 * 1024) : null;
-    if (req.body?.imageData && (!image || !["image/jpeg", "image/png", "image/webp"].includes(image.mimeType))) {
-      return sendError(res, 400, "Reference image অবশ্যই JPEG, PNG অথবা WEBP হতে হবে (সর্বোচ্চ ১ MB)।");
-    }
+    const durationSeconds = [4, 6, 8].includes(Number(req.body?.durationSeconds)) ? Number(req.body.durationSeconds) : 8;
+    const sampleCount = Math.min(4, Math.max(1, Number.isInteger(Number(req.body?.sampleCount)) ? Number(req.body.sampleCount) : 1));
+    const storageUri = typeof req.body?.storageUri === "string" && req.body.storageUri.startsWith("gs://") ? req.body.storageUri : "";
     const quota = await reserveMessage(req.user.uid, req.isAnonymous);
     if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
     const providers = (await getEnabledVertexProviders("video-generation")).filter(provider =>
-      ["gemini-omni-1.2-flash", "gemini-omni-1.1-flash-preview", "gemini-omni-flash-preview"].includes(provider.model)
-      && new URL(provider.baseURL).pathname.endsWith("/interactions"));
+      ["veo-3.1-generate-001", "veo-3.1-fast-generate-001"].includes(provider.model)
+      && new URL(provider.baseURL).pathname.endsWith("/models"));
     if (!providers.length) return sendError(res, 503, "Video Generation-এর Vertex AI Service Account Provider চালু নেই।");
     let lastError;
     for (const provider of providers) {
       const t = Date.now();
       try {
-        const endpoint = validateVertexEndpoint(provider.baseURL, "/interactions");
+        const endpoint = validateVertexEndpoint(provider.baseURL, "/models");
         const token = await getVertexAccessToken(provider);
-        const input = image
-          ? [{ type: "image", mime_type: image.mimeType, data: image.buffer.toString("base64") }, { type: "text", text: prompt }]
-          : [{ type: "text", text: prompt }];
-        const response = await fetch(endpoint, {
+        const modelEndpoint = new URL(encodeURIComponent(provider.model) + ":predictLongRunning", endpoint.toString().replace(/\\/$/, "") + "/");
+        const response = await fetch(modelEndpoint, {
           method: "POST",
           headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
           body: JSON.stringify({
-            model: provider.model, store: false, input,
-            response_format: [{ type: "video", delivery: "inline", aspect_ratio: aspectRatio, duration, resolution: "720p" }],
-            generation_config: { video_config: { task: image ? "image_to_video" : "text_to_video" } }
+            instances: [{ prompt }],
+            parameters: {
+              aspectRatio, durationSeconds, sampleCount,
+              ...(storageUri ? { storageUri } : {})
+            }
           }),
           signal: AbortSignal.timeout(240000)
         });
         const payload = await response.json().catch(() => ({}));
         if (!response.ok) { const error = new Error("Vertex video generation failed"); error.status = response.status; throw error; }
-        const video = payload?.steps?.flatMap(step => step?.content || []).find(item => item?.type === "video" && typeof item.data === "string");
-        if (!video?.data) throw new Error("Vertex returned no inline video; configure a supported inline response.");
-        const bytes = Buffer.from(video.data, "base64");
-        if (!bytes.length || bytes.length > 16 * 1024 * 1024) throw new Error("Generated video exceeds the 16 MB response limit");
-        await logCapability("video-generation", provider, "success", "VERTEX_VIDEO_GENERATED", "Video generated.", Date.now() - t, req.user.uid);
+        const operationName = safeText(payload?.name, 1200);
+        const expectedPrefix = endpoint.pathname.replace(/\\/$/, "") + "/" + provider.model + "/operations/";
+        if (!operationName || !operationName.startsWith(expectedPrefix)) throw new Error("Veo returned an invalid operation name");
+        await logCapability("video-generation", provider, "success", "VEO_VIDEO_QUEUED", "Veo video generation queued.", Date.now() - t, req.user.uid);
         res.set("Cache-Control", "no-store");
-        return res.json({ ok: true, videoData: "data:video/mp4;base64," + bytes.toString("base64"), mimeType: "video/mp4", provider: safeText(provider.name, 80), quota, durationMs: Date.now() - startedAt });
+        return res.status(202).json({ ok: true, status: "queued", operationName, provider: safeText(provider.name, 80), quota });
       } catch (error) {
         lastError = error;
         const safe = safeProviderTestError(error);
@@ -2101,10 +2102,59 @@ app.post("/api/video/generate", requireUser, async (req, res) => {
       }
     }
     const safe = safeProviderTestError(lastError || new Error("No Vertex video provider"));
-    return res.status(502).json({ ok: false, code: safe.code, error: "ভিডিও তৈরি করা যায়নি। Vertex AI project, service-account permissions ও Gemini Omni model access যাচাই করো।" });
+    return res.status(502).json({ ok: false, code: safe.code, error: "ভিডিও তৈরি করা যায়নি। Vertex AI project, service-account permissions ও Veo model access যাচাই করো।" });
   } catch (error) {
-    console.error("Vertex video generation failed:", error.message);
+    console.error("Veo video generation failed:", error.message);
     return sendError(res, 500, "ভিডিও তৈরি করা যায়নি।");
+  }
+});
+
+app.post("/api/video/status", requireUser, async (req, res) => {
+  if (!firebaseReady) return sendError(res, 503, "Video Generation database প্রস্তুত নয়।");
+  try {
+    const operationName = safeText(req.body?.operationName, 1200);
+    if (!operationName) return sendError(res, 400, "Operation Name দিতে হবে।");
+    const providers = (await getEnabledVertexProviders("video-generation")).filter(provider =>
+      ["veo-3.1-generate-001", "veo-3.1-fast-generate-001"].includes(provider.model)
+      && new URL(provider.baseURL).pathname.endsWith("/models"));
+    for (const provider of providers) {
+      const endpoint = validateVertexEndpoint(provider.baseURL, "/models");
+      const prefix = endpoint.pathname.replace(/\\/$/, "") + "/" + provider.model + "/operations/";
+      if (!operationName.startsWith(prefix) || operationName.length > prefix.length + 100) continue;
+      const token = await getVertexAccessToken(provider);
+      const pollEndpoint = new URL(encodeURIComponent(provider.model) + ":fetchPredictOperation", endpoint.toString().replace(/\\/$/, "") + "/");
+      const response = await fetch(pollEndpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
+        body: JSON.stringify({ operationName }),
+        signal: AbortSignal.timeout(45000)
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) { const error = new Error("Veo operation polling failed"); error.status = response.status; throw error; }
+      if (payload?.error) return res.status(502).json({ ok: false, status: "failed", error: safeText(payload.error.message, 500) || "Video generation failed." });
+      if (payload?.done !== true) {
+        res.set("Cache-Control", "no-store");
+        return res.json({ ok: true, status: "running", operationName });
+      }
+      const videos = Array.isArray(payload?.response?.videos) ? payload.response.videos : [];
+      const video = videos[0];
+      if (!video) return res.status(502).json({ ok: false, status: "failed", error: "Veo কোনো ভিডিও ফেরত দেয়নি।" });
+      const result = { ok: true, status: "completed", mimeType: video.mimeType || "video/mp4", operationName };
+      if (typeof video.bytesBase64Encoded === "string") {
+        const bytes = Buffer.from(video.bytesBase64Encoded, "base64");
+        if (!bytes.length || bytes.length > 16 * 1024 * 1024) return sendError(res, 502, "Generated video exceeds the 16 MB response limit.");
+        result.videoData = "data:video/mp4;base64," + bytes.toString("base64");
+      } else if (typeof video.gcsUri === "string" && video.gcsUri.startsWith("gs://")) {
+        result.videoUri = video.gcsUri;
+      } else return res.status(502).json({ ok: false, status: "failed", error: "Veo response-এ সমর্থিত video output পাওয়া যায়নি।" });
+      await logCapability("video-generation", provider, "success", "VEO_VIDEO_COMPLETED", "Veo video generation completed.", 0, req.user.uid);
+      res.set("Cache-Control", "no-store");
+      return res.json(result);
+    }
+    return sendError(res, 404, "এই Operation-এর জন্য সক্রিয় Veo Provider পাওয়া যায়নি।");
+  } catch (error) {
+    const safe = safeProviderTestError(error);
+    return res.status(Number(error?.status) || 502).json({ ok: false, code: safe.code, error: "ভিডিওর অবস্থা বা ফলাফল আনা যায়নি। Provider credentials ও Operation যাচাই করো।" });
   }
 });
 
