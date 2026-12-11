@@ -6,6 +6,7 @@ import { extractOpenAIImageResult, extractGeminiImageResult } from "./image-gene
 import { parseVisionImageData, extractOpenAIVisionText, extractGeminiVisionText } from "./vision-adapter.js";
 import { videoOperationDocId, isValidVeoOperationName, normalizeGcsPrefix, isGcsUriWithinPrefix, extractVeoVideoResult, readResponseBytesLimited } from "./video-generation-adapter.js";
 import { parseVideoUnderstandingData, extractGeminiVideoUnderstandingText, buildGeminiVideoModelMetadataURL } from "./video-understanding-adapter.js";
+import { parseAudioTranscriptionData, extractTranscriptionText } from "./audio-adapter.js";
 const categories=["image-generation","image-understanding","video-generation","video-understanding","web-search","web-browsing","speech-to-text","text-to-speech","realtime-voice","pdf-document","ocr","translation","audio-understanding","music-generation","embeddings-vector","moderation","code-execution"];
 test("registry exposes all 17 non-chat capability categories",()=>assert.deepEqual(getAPIAdapterCatalog().map(x=>x.categoryId),categories));
 test("implemented adapters are available for supported category pairs",()=>{
@@ -133,4 +134,38 @@ test("Gemini Video Understanding response and model metadata URL are normalized"
  const url=buildGeminiVideoModelMetadataURL("https://generativelanguage.googleapis.com/v1beta","gemini-2.5-flash","test-key");
  assert.equal(url.pathname,"/v1beta/models/gemini-2.5-flash");
  assert.equal(url.searchParams.get("key"),"test-key");
+});
+
+test("Speech-to-Text audio parser accepts supported container signatures and maps extensions",()=>{
+ const samples=[
+  ["audio/mpeg",Buffer.from("ID3\x04\x00\x00\x00\x00\x00\x00"),"mp3"],
+  ["audio/wav",Buffer.concat([Buffer.from("RIFF"),Buffer.alloc(4),Buffer.from("WAVE")]),"wav"],
+  ["audio/mp4",Buffer.concat([Buffer.from([0,0,0,24]),Buffer.from("ftyp"),Buffer.from("M4A "),Buffer.alloc(8)]),"m4a"],
+  ["audio/webm",Buffer.from([0x1a,0x45,0xdf,0xa3,0x93,0x42]),"webm"],
+  ["audio/ogg",Buffer.from("OggS\x00\x02"),"ogg"],
+  ["audio/flac",Buffer.from("fLaC\x00\x00"),"flac"]
+ ];
+ for(const [mime,bytes,extension] of samples){
+  const parsed=parseAudioTranscriptionData("data:"+mime+";base64,"+bytes.toString("base64"),1024);
+  assert.equal(parsed.mimeType,mime);
+  assert.equal(parsed.extension,extension);
+  assert.deepEqual(parsed.buffer,bytes);
+ }
+ const mp3Frame=Buffer.from([0xff,0xfb,0x90,0x64,0x00]);
+ assert.equal(parseAudioTranscriptionData("data:audio/mp3;base64,"+mp3Frame.toString("base64")).extension,"mp3");
+});
+
+test("Speech-to-Text rejects mismatched MIME, malformed data and files over limit",()=>{
+ const wav=Buffer.concat([Buffer.from("RIFF"),Buffer.alloc(4),Buffer.from("WAVE")]);
+ assert.equal(parseAudioTranscriptionData("data:audio/mpeg;base64,"+wav.toString("base64")),null);
+ assert.equal(parseAudioTranscriptionData("data:audio/wav;base64,"+wav.toString("base64").slice(0,-2)+"!!"),null);
+ assert.equal(parseAudioTranscriptionData("data:audio/wav;base64,"+wav.toString("base64"),4),null);
+ assert.equal(parseAudioTranscriptionData("data:audio/x-ms-wma;base64,"+wav.toString("base64")),null);
+});
+
+test("Speech-to-Text transcript output is trimmed, bounded and type checked",()=>{
+ assert.equal(extractTranscriptionText("  hello world  "),"hello world");
+ assert.equal(extractTranscriptionText("x".repeat(25000)).length,20000);
+ assert.equal(extractTranscriptionText("   "),"");
+ assert.equal(extractTranscriptionText({text:"no"}),"");
 });

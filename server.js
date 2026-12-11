@@ -10,6 +10,7 @@ import { extractOpenAIImageResult, extractGeminiImageResult } from "./image-gene
 import { parseVisionImageData, extractOpenAIVisionText, extractGeminiVisionText } from "./vision-adapter.js";
 import { videoOperationDocId, isValidVeoOperationName, normalizeGcsPrefix, isGcsUriWithinPrefix, extractVeoVideoResult, readJsonResponseLimited, readResponseBytesLimited } from "./video-generation-adapter.js";
 import { parseVideoUnderstandingData, extractGeminiVideoUnderstandingText, buildGeminiVideoModelMetadataURL } from "./video-understanding-adapter.js";
+import { parseAudioTranscriptionData, extractTranscriptionText } from "./audio-adapter.js";
 
 dotenv.config();
 
@@ -1794,9 +1795,8 @@ app.post("/api/audio/transcribe", requireUser, requireEnabledAPICategory("speech
   const startedAt = Date.now();
   if (!firebaseReady) return sendError(res, 503, "Speech-to-Text database প্রস্তুত নয়।");
   try {
-    const audio = validBase64Payload(req.body?.audioData, 8 * 1024 * 1024);
-    const allowed = new Set(["audio/mpeg", "audio/mp3", "audio/wav", "audio/x-wav", "audio/mp4", "audio/m4a", "audio/webm", "audio/ogg", "audio/flac"]);
-    if (!audio || !allowed.has(audio.mimeType)) return sendError(res, 400, "সমর্থিত audio Data URL দিতে হবে (MP3, WAV, M4A, WEBM, OGG বা FLAC; সর্বোচ্চ ৮ MB)।");
+    const audio = parseAudioTranscriptionData(req.body?.audioData, 8 * 1024 * 1024);
+    if (!audio) return sendError(res, 400, "সঠিক MP3, WAV, M4A, WEBM, OGG অথবা FLAC Audio Data URL দিতে হবে (সর্বোচ্চ ৮ MB)।");
     const quota = await reserveMessage(req.user.uid, req.isAnonymous);
     if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
     const providers = await getEnabledOpenAIProviders("speech-to-text");
@@ -1806,12 +1806,9 @@ app.post("/api/audio/transcribe", requireUser, requireEnabledAPICategory("speech
       const t = Date.now();
       try {
         const client = new OpenAI({ apiKey: decryptProviderApiKey(provider.encryptedApiKey), baseURL: provider.baseURL, timeout: 60000, maxRetries: 0 });
-        const ext = audio.mimeType.includes("mpeg") || audio.mimeType.includes("mp3") ? "mp3"
-          : audio.mimeType.includes("wav") ? "wav" : audio.mimeType.includes("mp4") || audio.mimeType.includes("m4a") ? "m4a"
-          : audio.mimeType.includes("webm") ? "webm" : audio.mimeType.includes("ogg") ? "ogg" : "flac";
-        const file = await toFile(audio.buffer, "audio." + ext, { type: audio.mimeType });
+        const file = await toFile(audio.buffer, "audio." + audio.extension, { type: audio.mimeType });
         const result = await client.audio.transcriptions.create({ file, model: provider.model, ...(safeText(req.body?.language, 12) ? { language: safeText(req.body.language, 12) } : {}) });
-        const transcript = safeText(result?.text, 20000);
+        const transcript = extractTranscriptionText(result?.text);
         if (!transcript) throw new Error("Empty transcription result");
         await logCapability("speech-to-text", provider, "success", "TRANSCRIPTION_OK", "Audio transcribed.", Date.now() - t, req.user.uid);
         res.set("Cache-Control", "no-store");
