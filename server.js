@@ -1125,7 +1125,7 @@ function publicUniversalAPIProvider(provider, index, categoryId = "") {
     enabled: provider.enabled === true,
     priority: Number.isInteger(provider.priority) ? provider.priority : index,
     hasApiKey: Boolean(provider.encryptedApiKey),
-    connectionTestSupported: provider.protocol === "openai-compatible",
+    connectionTestSupported: ["openai-compatible", "gemini-native", "anthropic-messages"].includes(provider.protocol),
     executionStatus: adapter?.status === "connectivity-only"
       ? "not-executable"
       : adapter?.status || "unsupported"
@@ -1311,17 +1311,17 @@ async function probeUniversalAPIProvider(provider, apiKey) {
     }
     const base = new URL(provider.baseURL);
     if (provider.protocol === "gemini-native") {
-      if (!base.pathname.replace(/\\/$/, "").endsWith("/v1beta")) {
-        base.pathname = base.pathname.replace(/\\/$/, "") + "/v1beta";
+      if (!base.pathname.replace(/\/$/, "").endsWith("/v1beta")) {
+        base.pathname = base.pathname.replace(/\/$/, "") + "/v1beta";
       }
-      base.pathname = base.pathname.replace(/\\/$/, "") + "/models";
+      base.pathname = base.pathname.replace(/\/$/, "") + "/models";
       base.searchParams.set("key", apiKey);
       endpoint = base;
     } else if (provider.protocol === "anthropic-messages") {
-      if (!base.pathname.replace(/\\/$/, "").endsWith("/v1")) {
-        base.pathname = base.pathname.replace(/\\/$/, "") + "/v1";
+      if (!base.pathname.replace(/\/$/, "").endsWith("/v1")) {
+        base.pathname = base.pathname.replace(/\/$/, "") + "/v1";
       }
-      base.pathname = base.pathname.replace(/\\/$/, "") + "/models";
+      base.pathname = base.pathname.replace(/\/$/, "") + "/models";
       headers["x-api-key"] = apiKey;
       headers["anthropic-version"] = "2023-06-01";
       endpoint = base;
