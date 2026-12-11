@@ -2074,7 +2074,7 @@ app.post("/api/video/generate", requireUser, async (req, res) => {
       try {
         const endpoint = validateVertexEndpoint(provider.baseURL, "/models");
         const token = await getVertexAccessToken(provider);
-        const modelEndpoint = new URL(encodeURIComponent(provider.model) + ":predictLongRunning", endpoint.toString().replace(/\/$/, "") + "/");
+        const modelEndpoint = new URL(endpoint.origin + endpoint.pathname.replace(/\/$/, "") + "/" + encodeURIComponent(provider.model) + ":predictLongRunning");
         const response = await fetch(modelEndpoint, {
           method: "POST",
           headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
@@ -2122,7 +2122,7 @@ app.post("/api/video/status", requireUser, async (req, res) => {
       const prefix = endpoint.pathname.replace(/\/$/, "") + "/" + provider.model + "/operations/";
       if (!operationName.startsWith(prefix) || operationName.length > prefix.length + 100) continue;
       const token = await getVertexAccessToken(provider);
-      const pollEndpoint = new URL(encodeURIComponent(provider.model) + ":fetchPredictOperation", endpoint.toString().replace(/\/$/, "") + "/");
+      const pollEndpoint = new URL(endpoint.origin + endpoint.pathname.replace(/\/$/, "") + "/" + encodeURIComponent(provider.model) + ":fetchPredictOperation");
       const response = await fetch(pollEndpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
