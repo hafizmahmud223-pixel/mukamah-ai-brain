@@ -10,7 +10,7 @@ import { extractOpenAIImageResult, extractGeminiImageResult } from "./image-gene
 import { parseVisionImageData, extractOpenAIVisionText, extractGeminiVisionText } from "./vision-adapter.js";
 import { videoOperationDocId, isValidVeoOperationName, normalizeGcsPrefix, isGcsUriWithinPrefix, extractVeoVideoResult, readJsonResponseLimited, readResponseBytesLimited } from "./video-generation-adapter.js";
 import { parseVideoUnderstandingData, extractGeminiVideoUnderstandingText, buildGeminiVideoModelMetadataURL } from "./video-understanding-adapter.js";
-import { parseAudioTranscriptionData, extractTranscriptionText } from "./audio-adapter.js";
+import { parseAudioTranscriptionData, extractTranscriptionText, readSpeechOutputBytes } from "./audio-adapter.js";
 
 dotenv.config();
 
@@ -1843,16 +1843,16 @@ app.post("/api/audio/speak", requireUser, requireEnabledAPICategory("text-to-spe
       const t = Date.now();
       try {
         const client = new OpenAI({ apiKey: decryptProviderApiKey(provider.encryptedApiKey), baseURL: provider.baseURL, timeout: 60000, maxRetries: 0 });
-        const speech = await client.audio.speech.create({
-          model: provider.model, voice: safeText(req.body?.voice, 40) || "alloy",
-          input, response_format: ["mp3", "wav", "opus", "aac", "flac"].includes(req.body?.format) ? req.body.format : "mp3"
-        });
-        const bytes = Buffer.from(await speech.arrayBuffer());
-        if (!bytes.length || bytes.length > 12 * 1024 * 1024) throw new Error("Speech output is empty or too large");
         const format = ["mp3", "wav", "opus", "aac", "flac"].includes(req.body?.format) ? req.body.format : "mp3";
+        const requestedVoice = typeof req.body?.voice === "string" && /^[A-Za-z0-9_-]{1,40}$/.test(req.body.voice)
+          ? req.body.voice : "alloy";
+        const speech = await client.audio.speech.create({
+          model: provider.model, voice: requestedVoice, input, response_format: format
+        });
+        const bytes = await readSpeechOutputBytes(speech, format, 12 * 1024 * 1024);
         await logCapability("text-to-speech", provider, "success", "SPEECH_OK", "Speech generated.", Date.now() - t, req.user.uid);
         res.set("Cache-Control", "no-store");
-        return res.json({ ok: true, audioData: "data:audio/" + format + ";base64," + bytes.toString("base64"), format, provider: safeText(provider.name, 80), quota, durationMs: Date.now() - startedAt });
+        return res.json({ ok: true, audioData: "data:" + ({ mp3: "audio/mpeg", wav: "audio/wav", opus: "audio/ogg", aac: "audio/aac", flac: "audio/flac" }[format]) + ";base64," + bytes.toString("base64"), format, provider: safeText(provider.name, 80), quota, durationMs: Date.now() - startedAt });
       } catch (error) {
         lastError = error;
         const safe = safeProviderTestError(error);

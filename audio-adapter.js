@@ -51,3 +51,63 @@ export function extractTranscriptionText(value) {
   if (typeof value !== "string") return "";
   return value.trim().slice(0, 20000);
 }
+
+const SPEECH_FORMAT_MIME = Object.freeze({
+  mp3: "audio/mpeg", wav: "audio/wav", opus: "audio/ogg", aac: "audio/aac", flac: "audio/flac"
+});
+
+function hasSpeechSignature(buffer, format) {
+  if (format === "mp3") {
+    return (buffer.length >= 3 && buffer.subarray(0,3).toString("ascii") === "ID3")
+      || (buffer.length >= 4 && buffer[0] === 0xff && (buffer[1] & 0xe0) === 0xe0 && (buffer[1] & 0x06) !== 0);
+  }
+  if (format === "wav") return buffer.length >= 12
+    && buffer.subarray(0,4).toString("ascii") === "RIFF"
+    && buffer.subarray(8,12).toString("ascii") === "WAVE";
+  if (format === "opus") return buffer.length >= 4 && buffer.subarray(0,4).toString("ascii") === "OggS";
+  if (format === "aac") return buffer.length >= 7 && buffer[0] === 0xff
+    && (buffer[1] & 0xf6) === 0xf0;
+  if (format === "flac") return buffer.length >= 4 && buffer.subarray(0,4).toString("ascii") === "fLaC";
+  return false;
+}
+
+export async function readSpeechOutputBytes(response, format, maxBytes = 12 * 1024 * 1024) {
+  if (!SPEECH_FORMAT_MIME[format]) throw new Error("Unsupported speech output format");
+  const contentType = response?.headers?.get?.("content-type")?.split(";")[0]?.trim().toLowerCase();
+  const expectedTypes = {
+    mp3: ["audio/mpeg", "audio/mp3", "application/octet-stream"],
+    wav: ["audio/wav", "audio/x-wav", "application/octet-stream"],
+    opus: ["audio/ogg", "audio/opus", "application/ogg", "application/octet-stream"],
+    aac: ["audio/aac", "audio/aacp", "application/octet-stream"],
+    flac: ["audio/flac", "audio/x-flac", "application/octet-stream"]
+  };
+  if (contentType && !expectedTypes[format].includes(contentType)) throw new Error("Speech output content type does not match requested format");
+  const declared = Number(response?.headers?.get?.("content-length") || 0);
+  if (declared > maxBytes) throw new Error("Speech output exceeds size limit");
+  let bytes;
+  if (!response?.body?.getReader) {
+    bytes = Buffer.from(await response.arrayBuffer());
+    if (bytes.length > maxBytes) throw new Error("Speech output exceeds size limit");
+  } else {
+    const reader = response.body.getReader(), chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel();
+          throw new Error("Speech output exceeds size limit");
+        }
+        chunks.push(Buffer.from(value));
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    bytes = Buffer.concat(chunks, total);
+  }
+  if (!bytes.length) throw new Error("Speech output is empty");
+  if (!hasSpeechSignature(bytes, format)) throw new Error("Speech output audio signature does not match requested format");
+  return bytes;
+}

@@ -6,7 +6,7 @@ import { extractOpenAIImageResult, extractGeminiImageResult } from "./image-gene
 import { parseVisionImageData, extractOpenAIVisionText, extractGeminiVisionText } from "./vision-adapter.js";
 import { videoOperationDocId, isValidVeoOperationName, normalizeGcsPrefix, isGcsUriWithinPrefix, extractVeoVideoResult, readResponseBytesLimited } from "./video-generation-adapter.js";
 import { parseVideoUnderstandingData, extractGeminiVideoUnderstandingText, buildGeminiVideoModelMetadataURL } from "./video-understanding-adapter.js";
-import { parseAudioTranscriptionData, extractTranscriptionText } from "./audio-adapter.js";
+import { parseAudioTranscriptionData, extractTranscriptionText, readSpeechOutputBytes } from "./audio-adapter.js";
 const categories=["image-generation","image-understanding","video-generation","video-understanding","web-search","web-browsing","speech-to-text","text-to-speech","realtime-voice","pdf-document","ocr","translation","audio-understanding","music-generation","embeddings-vector","moderation","code-execution"];
 test("registry exposes all 17 non-chat capability categories",()=>assert.deepEqual(getAPIAdapterCatalog().map(x=>x.categoryId),categories));
 test("implemented adapters are available for supported category pairs",()=>{
@@ -168,4 +168,25 @@ test("Speech-to-Text transcript output is trimmed, bounded and type checked",()=
  assert.equal(extractTranscriptionText("x".repeat(25000)).length,20000);
  assert.equal(extractTranscriptionText("   "),"");
  assert.equal(extractTranscriptionText({text:"no"}),"");
+});
+
+test("Text-to-Speech output validates each requested audio format signature",async()=>{
+ const samples=[
+  ["mp3",Buffer.from("ID3\x04\x00\x00\x00\x00\x00\x00")],
+  ["wav",Buffer.concat([Buffer.from("RIFF"),Buffer.alloc(4),Buffer.from("WAVE")])],
+  ["opus",Buffer.from("OggS\x00\x02")],
+  ["aac",Buffer.from([0xff,0xf1,0x50,0x80,0x00,0xff,0xfc])],
+  ["flac",Buffer.from("fLaC\x00\x00")]
+ ];
+ for(const [format,bytes] of samples){
+  const result=await readSpeechOutputBytes(new Response(bytes),format,1024);
+  assert.deepEqual(result,bytes);
+ }
+});
+
+test("Text-to-Speech rejects empty, mismatched and oversized provider audio",async()=>{
+ await assert.rejects(readSpeechOutputBytes(new Response(new Uint8Array()),"mp3",100),/empty/);
+ await assert.rejects(readSpeechOutputBytes(new Response(Buffer.from("not audio")),"mp3",100),/signature/);
+ await assert.rejects(readSpeechOutputBytes(new Response(Buffer.from("ID3\x04\x00\x00\x00\x00\x00\x00")),"mp3",4),/size limit/);
+ await assert.rejects(readSpeechOutputBytes(new Response(Buffer.from("ID3\x04\x00\x00\x00\x00\x00\x00"),{headers:{"content-type":"text/html"}}),"mp3",100),/content type/);
 });
