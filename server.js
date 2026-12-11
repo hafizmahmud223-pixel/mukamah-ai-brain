@@ -14,6 +14,7 @@ import { parseAudioTranscriptionData, extractTranscriptionText, readSpeechOutput
 import { buildRealtimeClientSecretRequest, buildRealtimeClientSecretURL, extractRealtimeClientSecret } from "./realtime-voice-adapter.js";
 import { parsePdfDocumentData as parsePdfDocumentDataStrict, validatePdfText } from "./pdf-document-adapter.js";
 import { parseOCRImageData, extractOCROpenAIText, extractOCRGeminiText } from "./ocr-adapter.js";
+import { normalizeTranslationInput, normalizeTranslationTarget, buildTranslationPrompt, extractTranslationText } from "./translation-adapter.js";
 
 dotenv.config();
 
@@ -1882,7 +1883,7 @@ app.post("/api/capabilities/:categoryId/execute", requireUser, requireEnabledAPI
   if (!supported.has(categoryId)) return sendError(res, 404, "এই Category-র Execution Adapter এখনো চালু নয়।");
   if (!firebaseReady) return sendError(res, 503, "Capability database প্রস্তুত নয়।");
   try {
-    const input = safeText(req.body?.text, 12000);
+    const input = categoryId === "translation" ? normalizeTranslationInput(req.body?.text) : safeText(req.body?.text, 12000);
     if (!input) return sendError(res, 400, "Text দিতে হবে।");
     const quota = await reserveMessage(req.user.uid, req.isAnonymous);
     if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
@@ -1908,7 +1909,7 @@ app.post("/api/capabilities/:categoryId/execute", requireUser, requireEnabledAPI
           const endpoint = validateCustomRestURL(provider.baseURL, allowedHosts);
           const requestBody = {
             model: provider.model, input, text: input, prompt: input, category: categoryId,
-            ...(categoryId === "translation" ? { targetLanguage: safeText(req.body?.targetLanguage, 40) || "Bengali" } : {})
+            ...(categoryId === "translation" ? { targetLanguage: normalizeTranslationTarget(req.body?.targetLanguage) } : {})
           };
           const response = await requestCustomRest({
             endpoint,
@@ -1924,12 +1925,12 @@ app.post("/api/capabilities/:categoryId/execute", requireUser, requireEnabledAPI
           const completion = await client.chat.completions.create({
             model: provider.model,
             messages: [
-              { role: "system", content: "Translate the user's text into " + target + ". Preserve meaning, tone, names and formatting. Return only the translation." },
+              { role: "system", content: buildTranslationPrompt(target) },
               { role: "user", content: input }
             ],
             max_tokens: 3000
           });
-          output = safeText(completion?.choices?.[0]?.message?.content, 16000);
+          output = extractTranslationText(completion);
         } else if (categoryId === "embeddings-vector") {
           const result = await client.embeddings.create({ model: provider.model, input });
           const vector = result?.data?.[0]?.embedding;
@@ -1942,6 +1943,7 @@ app.post("/api/capabilities/:categoryId/execute", requireUser, requireEnabledAPI
           output = { flagged: item.flagged === true, categories: item.categories || {}, categoryScores: item.category_scores || {} };
           }
         }
+        if (categoryId === "translation") output = extractTranslationText(output);
         if (!output || (typeof output === "string" && !output.trim())) throw new Error("Empty capability response");
         await logCapability(categoryId, provider, "success", categoryId.toUpperCase().replace(/-/g, "_") + "_OK", "Capability executed.", Date.now() - t, req.user.uid);
         res.set("Cache-Control", "no-store");
@@ -2344,7 +2346,7 @@ app.post("/api/anthropic/:categoryId/execute", requireUser, requireEnabledAPICat
   }
   if (!firebaseReady) return sendError(res, 503, "Anthropic Capability database প্রস্তুত নয়।");
   try {
-    const textInput = safeText(req.body?.text, 10000);
+    const textInput = categoryId === "translation" ? normalizeTranslationInput(req.body?.text, 10000) : safeText(req.body?.text, 10000);
     const file = categoryId === "pdf-document" ? parsePdfDocumentData(req.body?.fileData, 1024 * 1024) : req.body?.fileData ? validBase64Payload(req.body.fileData, 1024 * 1024) : null;
     if (categoryId === "translation" && !textInput) return sendError(res, 400, "অনুবাদের জন্য Text দিতে হবে।");
     if (categoryId === "image-understanding" && (!file || !["image/jpeg", "image/png", "image/gif", "image/webp"].includes(file.mimeType))) {
@@ -2357,12 +2359,12 @@ app.post("/api/anthropic/:categoryId/execute", requireUser, requireEnabledAPICat
     if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
     const providers = await getEnabledAnthropicProviders(categoryId);
     if (!providers.length) return sendError(res, 503, "এই Category-র Anthropic Messages Provider চালু নেই।");
-    const target = safeText(req.body?.targetLanguage, 40) || "Bengali";
+    const target = normalizeTranslationTarget(req.body?.targetLanguage);
     const prompt = safeText(req.body?.prompt, 2000) || (categoryId === "image-understanding"
       ? "ছবিটিতে কী দেখা যাচ্ছে? বিস্তারিতভাবে বর্ণনা করো।"
       : categoryId === "pdf-document"
         ? "এই PDF-টি বিশ্লেষণ করে মূল বিষয়, গুরুত্বপূর্ণ তথ্য ও সারাংশ দাও।"
-        : "Translate the following text into " + target + ". Preserve meaning and formatting; return only the translation.");
+        : buildTranslationPrompt(target));
     const content = [];
     if (categoryId === "translation") content.push({ type: "text", text: prompt + "\n\n" + textInput });
     else if (categoryId === "image-understanding") {
@@ -2376,7 +2378,8 @@ app.post("/api/anthropic/:categoryId/execute", requireUser, requireEnabledAPICat
     for (const provider of providers) {
       const t = Date.now();
       try {
-        const answer = await runAnthropicMessage(provider, content, 3000);
+        const rawAnswer = await runAnthropicMessage(provider, content, 3000);
+        const answer = categoryId === "translation" ? extractTranslationText(rawAnswer) : rawAnswer;
         if (!answer) throw new Error("Anthropic returned an empty response");
         await logCapability(categoryId, provider, "success", "ANTHROPIC_" + categoryId.toUpperCase().replace(/-/g, "_") + "_OK", "Anthropic capability executed.", Date.now() - t, req.user.uid);
         res.set("Cache-Control", "no-store");
@@ -2410,7 +2413,7 @@ app.post("/api/gemini/:categoryId/execute", requireUser, requireEnabledAPICatego
   }
   if (!firebaseReady) return sendError(res, 503, "Gemini Capability database প্রস্তুত নয়।");
   try {
-    const textInput = validatePdfText(req.body?.text, 10000);
+    const textInput = categoryId === "translation" ? normalizeTranslationInput(req.body?.text, 10000) : validatePdfText(req.body?.text, 10000);
     const rawFile = req.body?.fileData;
     const file = categoryId === "video-understanding"
       ? parseVideoUnderstandingData(rawFile, 1024 * 1024)
@@ -2432,13 +2435,13 @@ app.post("/api/gemini/:categoryId/execute", requireUser, requireEnabledAPICatego
     if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
     const providers = await getEnabledGeminiProviders(categoryId);
     if (!providers.length) return sendError(res, 503, "এই Category-র Gemini Native Provider চালু নেই।");
-    const target = safeText(req.body?.targetLanguage, 40) || "Bengali";
+    const target = normalizeTranslationTarget(req.body?.targetLanguage);
     const prompt = safeText(req.body?.prompt, 2000) || ({
       "pdf-document": "এই ডকুমেন্টটি বিশ্লেষণ করে মূল বিষয়, গুরুত্বপূর্ণ তথ্য ও সারাংশ দাও।",
       "video-understanding": "এই ভিডিওর বিষয়বস্তু, দৃশ্য ও গুরুত্বপূর্ণ ঘটনাগুলো সংক্ষেপে বর্ণনা করো।",
       "audio-understanding": "এই অডিও বিশ্লেষণ করে কথাবার্তা, শব্দ ও গুরুত্বপূর্ণ তথ্য বর্ণনা করো।",
       "ocr": "ছবির সব দৃশ্যমান লেখা হুবহু শনাক্ত করে সাজানোভাবে দাও। অনুমান করে কোনো লেখা যোগ করবে না.",
-      translation: "Translate the text into " + target + ". Preserve meaning and formatting; return only the translation."
+      translation: buildTranslationPrompt(target)
     })[categoryId];
     const parts = [{ text: categoryId === "translation" ? prompt + "\n\n" + textInput : prompt }];
     if (file) {
@@ -2453,7 +2456,7 @@ app.post("/api/gemini/:categoryId/execute", requireUser, requireEnabledAPICatego
         const result = await runGeminiGenerate(provider, [{ parts }]);
         const answer = categoryId === "video-understanding"
           ? extractGeminiVideoUnderstandingText(result.answer)
-          : result.answer;
+          : categoryId === "translation" ? extractTranslationText(result.answer) : result.answer;
         await logCapability(categoryId, provider, "success", "GEMINI_" + categoryId.toUpperCase().replace(/-/g, "_") + "_OK", "Gemini capability executed.", Date.now() - t, req.user.uid);
         res.set("Cache-Control", "no-store");
         return res.json({ ok: true, result: answer, provider: safeText(provider.name, 80), quota, durationMs: Date.now() - startedAt });
