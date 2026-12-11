@@ -5,7 +5,7 @@ import OpenAI, { toFile } from "openai";
 import admin from "firebase-admin";
 import crypto from "node:crypto";
 import { getAPIAdapterCatalog, getCategoryAdapterCatalog } from "./api-adapters.js";
-import { normalizeAllowedHosts, validateCustomRestURL, assertPublicCustomRestHost, extractCustomRestResult } from "./custom-rest-adapter.js";
+import { normalizeAllowedHosts, validateCustomRestURL, assertPublicCustomRestHost, extractCustomRestResult, requestCustomRest } from "./custom-rest-adapter.js";
 
 dotenv.config();
 
@@ -1906,45 +1906,17 @@ app.post("/api/capabilities/:categoryId/execute", requireUser, requireEnabledAPI
         if (provider.protocol === "custom-rest") {
           const allowedHosts = normalizeAllowedHosts(process.env.CUSTOM_REST_ALLOWED_HOSTS);
           const endpoint = validateCustomRestURL(provider.baseURL, allowedHosts);
-          await assertPublicCustomRestHost(endpoint.hostname);
-          const controller = new AbortController();
-          const timeout = setTimeout(() => controller.abort(), 20000);
-          try {
-            const response = await fetch(endpoint, {
-              method: "POST", redirect: "error", signal: controller.signal,
-              headers: {
-                "Accept": "application/json", "Content-Type": "application/json",
-                "Authorization": "Bearer " + decryptProviderApiKey(provider.encryptedApiKey)
-              },
-              body: JSON.stringify({
-                model: provider.model, input, text: input, prompt: input, category: categoryId,
-                ...(categoryId === "translation" ? { targetLanguage: safeText(req.body?.targetLanguage, 40) || "Bengali" } : {})
-              })
-            });
-            const declaredLength = Number(response.headers.get("content-length") || 0);
-            if (declaredLength > 1024 * 1024) throw new Error("Custom REST response too large");
-            if (!response.body) throw new Error("Custom REST response body is empty");
-            const reader = response.body.getReader();
-            const chunks = [];
-            let received = 0;
-            try {
-              while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                received += value.byteLength;
-                if (received > 1024 * 1024) {
-                  await reader.cancel();
-                  throw new Error("Custom REST response too large");
-                }
-                chunks.push(Buffer.from(value));
-              }
-            } finally { reader.releaseLock(); }
-            const raw = Buffer.concat(chunks).toString("utf8");
-            if (!response.ok) { const error = new Error("Custom REST provider request failed"); error.status = response.status; throw error; }
-            let payload;
-            try { payload = JSON.parse(raw); } catch { throw new Error("Custom REST returned invalid JSON"); }
-            output = extractCustomRestResult(payload, categoryId);
-          } finally { clearTimeout(timeout); }
+          const requestBody = {
+            model: provider.model, input, text: input, prompt: input, category: categoryId,
+            ...(categoryId === "translation" ? { targetLanguage: safeText(req.body?.targetLanguage, 40) || "Bengali" } : {})
+          };
+          const response = await requestCustomRest({
+            endpoint,
+            apiKey: decryptProviderApiKey(provider.encryptedApiKey),
+            body: requestBody,
+            allowedHosts
+          });
+          output = extractCustomRestResult(response, categoryId);
         } else {
           const client = new OpenAI({ apiKey: decryptProviderApiKey(provider.encryptedApiKey), baseURL: provider.baseURL, timeout: 45000, maxRetries: 0 });
           if (categoryId === "translation") {

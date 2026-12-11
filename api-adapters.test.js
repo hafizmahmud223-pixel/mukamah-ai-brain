@@ -1,49 +1,30 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { API_ADAPTERS, getAPIAdapterCatalog, getCategoryAdapterCatalog } from "./api-adapters.js";
-
-const expectedCategories = [
-  "image-generation", "image-understanding", "video-generation", "video-understanding",
-  "web-search", "web-browsing", "speech-to-text", "text-to-speech", "realtime-voice",
-  "pdf-document", "ocr", "translation", "audio-understanding", "music-generation",
-  "embeddings-vector", "moderation", "code-execution"
-];
-
-test("registry exposes all 17 non-chat capability categories", () => {
-  const catalog = getAPIAdapterCatalog();
-  assert.deepEqual(catalog.map(item => item.categoryId), expectedCategories);
+import { normalizeAllowedHosts, validateCustomRestURL, assertPublicCustomRestHost, extractCustomRestResult } from "./custom-rest-adapter.js";
+const categories=["image-generation","image-understanding","video-generation","video-understanding","web-search","web-browsing","speech-to-text","text-to-speech","realtime-voice","pdf-document","ocr","translation","audio-understanding","music-generation","embeddings-vector","moderation","code-execution"];
+test("registry exposes all 17 non-chat capability categories",()=>assert.deepEqual(getAPIAdapterCatalog().map(x=>x.categoryId),categories));
+test("implemented adapters are available for supported category pairs",()=>{
+ for(const [c,p] of [["image-generation","openai-compatible"],["image-understanding","anthropic-messages"],["pdf-document","gemini-native"],["ocr","gemini-native"],["web-search","gemini-native"],["video-understanding","gemini-native"],["video-generation","vertex-ai-service-account"],["music-generation","vertex-ai-service-account"],["code-execution","piston-sandbox"],["translation","custom-rest"],["embeddings-vector","custom-rest"],["moderation","custom-rest"]]) assert.equal(getCategoryAdapterCatalog(c).find(x=>x.id===p)?.status,"available",c+"/"+p);
 });
-
-test("supported adapters are marked executable only for implemented category pairs", () => {
-  const cases = [
-    ["image-generation", "openai-compatible"],
-    ["image-understanding", "anthropic-messages"],
-    ["pdf-document", "gemini-native"],
-    ["ocr", "gemini-native"],
-    ["web-search", "gemini-native"],
-    ["video-understanding", "gemini-native"],
-    ["video-generation", "vertex-ai-service-account"],
-    ["music-generation", "vertex-ai-service-account"],
-    ["code-execution", "piston-sandbox"]
-  ];
-  for (const [category, protocol] of cases) {
-    const adapter = getCategoryAdapterCatalog(category).find(item => item.id === protocol);
-    assert.ok(adapter, category + " must list " + protocol);
-    assert.equal(adapter.status, "available", category + " / " + protocol);
-  }
+test("Custom REST is executable only for Translation, Embeddings and Moderation",()=>{
+ for(const c of categories) assert.equal(getCategoryAdapterCatalog(c).find(x=>x.id==="custom-rest").status,["translation","embeddings-vector","moderation"].includes(c)?"available":"connectivity-only");
+ assert.equal(API_ADAPTERS["custom-rest"].status,"connectivity-only");
+ assert.equal(getCategoryAdapterCatalog("owner-created-category")[0].status,"connectivity-only");
 });
-
-test("unimplemented custom REST remains planned and is not advertised as executable", () => {
-  for (const category of expectedCategories) {
-    const adapter = getCategoryAdapterCatalog(category).find(item => item.id === "custom-rest");
-    assert.ok(adapter);
-    assert.equal(adapter.status, "planned");
-  }
-  assert.equal(API_ADAPTERS["custom-rest"].status, "planned");
+test("allowlist normalization and HTTPS host validation",()=>{
+ assert.deepEqual(normalizeAllowedHosts("API.Example.com., api.example.com"),["api.example.com"]);
+ assert.equal(validateCustomRestURL("https://api.example.com/v1/run",["api.example.com"]).hostname,"api.example.com");
+ for(const u of ["http://api.example.com","https://127.0.0.1","https://user:pass@api.example.com","https://api.example.com:8443"]) assert.throws(()=>validateCustomRestURL(u,["api.example.com"]));
 });
-
-test("unknown owner-created categories retain a generic REST configuration profile", () => {
-  const adapters = getCategoryAdapterCatalog("owner-created-category");
-  assert.deepEqual(adapters.map(item => item.id), ["custom-rest"]);
-  assert.equal(adapters[0].status, "planned");
+test("DNS validation rejects mixed public and private answers",async()=>{
+ await assert.rejects(assertPublicCustomRestHost("api.example.com",async()=>[{address:"8.8.8.8"},{address:"127.0.0.1"}]));
+ await assert.doesNotReject(assertPublicCustomRestHost("api.example.com",async()=>[{address:"8.8.8.8"}]));
+});
+test("custom REST response mappings validate all three schemas",()=>{
+ assert.equal(extractCustomRestResult({translation:"হ্যালো"},"translation"),"হ্যালো");
+ assert.deepEqual(extractCustomRestResult({data:[{embedding:[0.1,0.2]}]},"embeddings-vector"),{embedding:[0.1,0.2],dimensions:2,model:""});
+ assert.deepEqual(extractCustomRestResult({result:{flagged:true,categories:{spam:true}}},"moderation"),{flagged:true,categories:{spam:true},categoryScores:{}});
+ assert.throws(()=>extractCustomRestResult({embedding:[1,"x"]},"embeddings-vector"));
+ assert.throws(()=>extractCustomRestResult({flagged:"yes"},"moderation"));
 });

@@ -1,7 +1,122 @@
-import { lookup } from "node:dns/promises";
+import { lookup as dnsLookup } from "node:dns/promises";
+import https from "node:https";
 import net from "node:net";
-export function normalizeAllowedHosts(value) { return String(value || "").split(",").map(v => v.trim().toLowerCase().replace(/\.$/, "")).filter(Boolean); }
-export function validateCustomRestURL(value, allowedHosts = []) { let url; try { url = new URL(String(value || "").trim()); } catch { throw new Error("Custom REST API URL সঠিক নয়।"); } const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, ""); if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash || (url.port && url.port !== "443") || net.isIP(host) || !allowedHosts.includes(host)) throw new Error("Custom REST URL অবশ্যই HTTPS এবং allowlisted hostname হতে হবে।"); return url; }
-function isPublicAddress(address) { const v = net.isIP(address); if (v === 4) { const [a,b] = address.split(".").map(Number); return !(a === 0 || a === 10 || a === 127 || a >= 224 || (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && (b === 168 || b === 0)) || (a === 198 && (b === 18 || b === 19 || b === 51)) || (a === 203 && b === 0)); } if (v === 6) { const x = address.toLowerCase(); return !x.startsWith("::ffff:") && /^2[0-9a-f]{0,3}:/.test(x) && !x.startsWith("2001:db8:"); } return false; }
-export async function assertPublicCustomRestHost(hostname, resolver = lookup) { const addresses = await resolver(hostname, { all: true, verbatim: true }); if (!Array.isArray(addresses) || !addresses.length || addresses.some(v => !isPublicAddress(v.address))) throw new Error("Custom REST hostname-এর DNS public IP-তে resolve হচ্ছে না।"); return addresses; }
-export function extractCustomRestResult(payload, categoryId) { if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("Custom REST response JSON object হতে হবে।"); if (categoryId === "embeddings-vector") { const vector = payload.embedding ?? payload.data?.[0]?.embedding ?? payload.result?.embedding; if (!Array.isArray(vector) || !vector.length || vector.length > 20000 || vector.some(v => typeof v !== "number" || !Number.isFinite(v))) throw new Error("Invalid embedding vector"); return { embedding: vector, dimensions: vector.length, model: String(payload.model || "").slice(0,100) }; } if (categoryId === "moderation") { const item = payload.result && typeof payload.result === "object" ? payload.result : payload; if (typeof item.flagged !== "boolean") throw new Error("Invalid moderation response"); return { flagged:item.flagged, categories:item.categories || {}, categoryScores:item.category_scores || item.categoryScores || {} }; } const value = payload.translation ?? payload.output ?? payload.text ?? payload.result?.translation ?? payload.result?.output ?? payload.result?.text ?? payload.choices?.[0]?.message?.content; if (typeof value !== "string" || !value.trim()) throw new Error("Missing output text"); return value.trim().slice(0,16000); }
+
+export function normalizeAllowedHosts(value) {
+  return [...new Set(String(value || "").split(",").map(v => v.trim().toLowerCase().replace(/\\.$/, "")).filter(Boolean))];
+}
+
+export function validateCustomRestURL(value, allowedHosts = []) {
+  let url;
+  try { url = new URL(String(value || "").trim()); }
+  catch { throw new Error("Custom REST API URL সঠিক নয়।"); }
+  const host = url.hostname.toLowerCase().replace(/^\\[|\\]$/g, "").replace(/\\.$/, "");
+  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash ||
+      (url.port && url.port !== "443") || net.isIP(host) || !allowedHosts.includes(host) ||
+      !/^[a-z0-9.-]+$/.test(host)) {
+    throw new Error("Custom REST URL অবশ্যই HTTPS এবং allowlisted hostname হতে হবে।");
+  }
+  return url;
+}
+
+function isPublicAddress(address) {
+  const family = net.isIP(address);
+  if (family === 4) {
+    const [a,b,c] = address.split(".").map(Number);
+    return !(a === 0 || a === 10 || a === 127 || a >= 224 ||
+      (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) || (a === 192 && (b === 0 || b === 168)) ||
+      (a === 198 && (b === 18 || b === 19 || b === 51)) ||
+      (a === 203 && b === 0 && c === 113));
+  }
+  if (family === 6) {
+    const x = address.toLowerCase();
+    return /^2[0-9a-f]{3}:/.test(x) && !x.startsWith("2001:db8:") &&
+      !x.startsWith("2001:") && !x.startsWith("2002:") ? false :
+      /^2[0-9a-f]{3}:/.test(x) && !x.startsWith("2001:db8:");
+  }
+  return false;
+}
+
+export async function assertPublicCustomRestHost(hostname, resolver = dnsLookup) {
+  const addresses = await resolver(hostname, { all: true, verbatim: true });
+  if (!Array.isArray(addresses) || !addresses.length ||
+      addresses.some(item => !isPublicAddress(item.address))) {
+    throw new Error("Custom REST hostname-এর DNS public IP-তে resolve হচ্ছে না।");
+  }
+  return addresses;
+}
+
+export function extractCustomRestResult(payload, categoryId) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("Custom REST response JSON object হতে হবে।");
+  if (categoryId === "embeddings-vector") {
+    const vector = payload.embedding ?? payload.data?.[0]?.embedding ?? payload.result?.embedding;
+    if (!Array.isArray(vector) || !vector.length || vector.length > 20000 ||
+        vector.some(v => typeof v !== "number" || !Number.isFinite(v))) throw new Error("Invalid embedding vector");
+    return { embedding: vector, dimensions: vector.length, model: String(payload.model || "").slice(0,100) };
+  }
+  if (categoryId === "moderation") {
+    const item = payload.result && typeof payload.result === "object" ? payload.result : payload;
+    if (typeof item.flagged !== "boolean") throw new Error("Invalid moderation response");
+    return { flagged: item.flagged, categories: item.categories || {},
+      categoryScores: item.category_scores || item.categoryScores || {} };
+  }
+  const value = payload.translation ?? payload.output ?? payload.text ??
+    payload.result?.translation ?? payload.result?.output ?? payload.result?.text ??
+    payload.choices?.[0]?.message?.content;
+  if (typeof value !== "string" || !value.trim()) throw new Error("Missing output text");
+  return value.trim().slice(0,16000);
+}
+
+export async function requestCustomRest({ endpoint, apiKey, body, allowedHosts, resolver = dnsLookup, timeoutMs = 20000 }) {
+  const url = validateCustomRestURL(endpoint.toString(), allowedHosts);
+  const addresses = await assertPublicCustomRestHost(url.hostname, resolver);
+  const payload = Buffer.from(JSON.stringify(body), "utf8");
+  if (payload.length > 256 * 1024) throw new Error("Custom REST request too large");
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      error ? reject(error) : resolve(value);
+    };
+    const agent = new https.Agent({
+      keepAlive: false,
+      lookup: (_hostname, options, callback) => {
+        if (options?.all) callback(null, addresses);
+        else callback(null, addresses[0].address, net.isIP(addresses[0].address));
+      }
+    });
+    const req = https.request(url, {
+      method: "POST", agent, servername: url.hostname,
+      headers: {
+        "Accept": "application/json", "Content-Type": "application/json",
+        "Content-Length": payload.length, "Authorization": "Bearer " + apiKey
+      }
+    }, res => {
+      const chunks = [];
+      let size = 0;
+      res.on("data", chunk => {
+        size += chunk.length;
+        if (size > 1024 * 1024) {
+          req.destroy(new Error("Custom REST response too large"));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.on("end", () => {
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          finish(new Error("Custom REST provider request failed (HTTP " + res.statusCode + ")"));
+          return;
+        }
+        try { finish(null, JSON.parse(Buffer.concat(chunks).toString("utf8"))); }
+        catch { finish(new Error("Custom REST returned invalid JSON")); }
+      });
+      res.on("error", error => finish(error));
+    });
+    const timer = setTimeout(() => req.destroy(new Error("Custom REST request timed out")), timeoutMs);
+    req.on("error", error => finish(error));
+    req.end(payload);
+  }).finally(() => agent.destroy());
+}
