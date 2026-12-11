@@ -2147,6 +2147,47 @@ app.post("/api/video/status", requireUser, async (req, res) => {
       } else if (typeof video.gcsUri === "string" && video.gcsUri.startsWith("gs://")) {
         result.videoUri = video.gcsUri;
       } else return res.status(502).json({ ok: false, status: "failed", error: "Veo response-এ সমর্থিত video output পাওয়া যায়নি।" });
+app.post("/api/video/download", requireUser, async (req, res) => {
+  if (!firebaseReady) return sendError(res, 503, "Video Generation database প্রস্তুত নয়।");
+  try {
+    const gcsUri = safeText(req.body?.videoUri, 2000);
+    const configured = safeText(process.env.VERTEX_VIDEO_STORAGE_URI, 1000);
+    if (!configured.startsWith("gs://") || !configured.endsWith("/")) {
+      return sendError(res, 503, "ভিডিও Cloud Storage Download চালু করতে Render-এ VERTEX_VIDEO_STORAGE_URI সেট করতে হবে।");
+    }
+    if (!gcsUri.startsWith(configured)) return sendError(res, 403, "এই ভিডিওটি কনফিগার করা Storage Folder-এর মধ্যে নেই।");
+    const match = /^gs:\/\/([a-z0-9][a-z0-9._-]{1,220})\/(.+)$/.exec(gcsUri);
+    if (!match || match[2].split("/").some(part => !part || part === "." || part === "..")) {
+      return sendError(res, 400, "Cloud Storage video URI সঠিক নয়।");
+    }
+    const tokenProvider = (await getEnabledVertexProviders("video-generation")).find(provider =>
+      ["veo-3.1-generate-001", "veo-3.1-fast-generate-001"].includes(provider.model));
+    if (!tokenProvider) return sendError(res, 503, "Veo Provider চালু নেই।");
+    const token = await getVertexAccessToken(tokenProvider);
+    const objectUrl = new URL("https://storage.googleapis.com/storage/v1/b/" +
+      encodeURIComponent(match[1]) + "/o/" + encodeURIComponent(match[2]) + "?alt=media");
+    const response = await fetch(objectUrl, {
+      headers: { Authorization: "Bearer " + token },
+      signal: AbortSignal.timeout(90000)
+    });
+    if (!response.ok) return sendError(res, response.status === 404 ? 404 : 502, "Cloud Storage থেকে ভিডিও আনা যায়নি। Bucket permission ও output URI পরীক্ষা করো।");
+    const length = Number(response.headers.get("content-length") || 0);
+    if (length > 64 * 1024 * 1024) return sendError(res, 413, "ভিডিওটি 64 MB-এর বেশি; এই Download Route-এর সীমা অতিক্রম করেছে।");
+    const bytes = Buffer.from(await response.arrayBuffer());
+    if (!bytes.length || bytes.length > 64 * 1024 * 1024) return sendError(res, 413, "ভিডিওটি খালি অথবা 64 MB-এর বেশি।");
+    res.set({
+      "Content-Type": "video/mp4",
+      "Content-Length": String(bytes.length),
+      "Content-Disposition": 'attachment; filename="mukamah-video.mp4"',
+      "Cache-Control": "private, no-store"
+    });
+    return res.send(bytes);
+  } catch (error) {
+    console.error("Veo Storage download failed:", error.message);
+    return sendError(res, 502, "Cloud Storage থেকে ভিডিও ডাউনলোড করা যায়নি।");
+  }
+});
+
       await logCapability("video-generation", provider, "success", "VEO_VIDEO_COMPLETED", "Veo video generation completed.", 0, req.user.uid);
       res.set("Cache-Control", "no-store");
       return res.json(result);
