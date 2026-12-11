@@ -7,6 +7,7 @@ import crypto from "node:crypto";
 import { getAPIAdapterCatalog, getCategoryAdapterCatalog } from "./api-adapters.js";
 import { normalizeAllowedHosts, validateCustomRestURL, assertPublicCustomRestHost, extractCustomRestResult, requestCustomRest } from "./custom-rest-adapter.js";
 import { extractOpenAIImageResult, extractGeminiImageResult } from "./image-generation-adapter.js";
+import { parseVisionImageData, extractOpenAIVisionText, extractGeminiVisionText } from "./vision-adapter.js";
 
 dotenv.config();
 
@@ -1618,7 +1619,7 @@ async function getEnabledVisionProviders(categoryId) {
     : (Number(a.priority) || 0) - (Number(b.priority) || 0));
   return enabled;
 }
-async function runVisionProvider(provider, imageData, mimeType, prompt) {
+async function runVisionProvider(provider, image, prompt) {
   const apiKey = decryptProviderApiKey(provider.encryptedApiKey);
   if (provider.protocol === "openai-compatible") {
     const client = new OpenAI({ apiKey, baseURL: provider.baseURL, timeout: 30000, maxRetries: 0 });
@@ -1626,11 +1627,11 @@ async function runVisionProvider(provider, imageData, mimeType, prompt) {
       model: provider.model,
       messages: [{ role: "user", content: [
         { type: "text", text: prompt },
-        { type: "image_url", image_url: { url: imageData } }
+        { type: "image_url", image_url: { url: image.dataURL } }
       ] }],
       max_tokens: 1200
     });
-    return safeText(completion?.choices?.[0]?.message?.content, 12000);
+    return extractOpenAIVisionText(completion);
   }
   if (provider.protocol === "gemini-native") {
     const base = versionedProviderBaseURL(provider.baseURL, "v1beta");
@@ -1639,15 +1640,22 @@ async function runVisionProvider(provider, imageData, mimeType, prompt) {
     const timeout = setTimeout(() => controller.abort(), 30000);
     try {
       const response = await fetch(base + "/models/" + encodeURIComponent(model) + ":generateContent?key=" + encodeURIComponent(apiKey), {
-        method: "POST", headers: { "Content-Type": "application/json" }, signal: controller.signal,
-        body: JSON.stringify({ contents: [{ parts: [
-          { text: prompt }, { inlineData: { mimeType, data: imageData.split(",")[1] } }
+        method: "POST", headers: { "Content-Type": "application/json" },
+        redirect: "error", signal: controller.signal,
+        body: JSON.stringify({ contents: [{ role: "user", parts: [
+          { text: prompt }, { inlineData: { mimeType: image.mimeType, data: image.base64 } }
         ] }], generationConfig: { maxOutputTokens: 1200 } })
       });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) { const error = new Error("Gemini Vision request failed"); error.status = response.status; throw error; }
-      return safeText(payload?.candidates?.[0]?.content?.parts?.map(part => part.text || "").join("\n"), 12000);
+      return extractGeminiVisionText(payload);
     } finally { clearTimeout(timeout); }
+  }
+  if (provider.protocol === "anthropic-messages") {
+    return runAnthropicMessage(provider, [
+      { type: "text", text: prompt },
+      { type: "image", source: { type: "base64", media_type: image.mimeType, data: image.base64 } }
+    ], 1200);
   }
   throw new Error("Vision protocol is not supported");
 }
@@ -2537,20 +2545,15 @@ app.post("/api/ocr/extract", requireUser, requireEnabledAPICategory("ocr"), asyn
   }
 });
 
-// IMAGE UNDERSTANDING: OpenAI-compatible vision providers only.
+// IMAGE UNDERSTANDING: OpenAI-compatible, Gemini Native and Anthropic Messages vision providers.
 app.post("/api/vision/analyze", requireUser, requireEnabledAPICategory("image-understanding"), async (req, res) => {
   const startedAt = Date.now();
   if (!firebaseReady) return sendError(res, 503, "Vision API database প্রস্তুত নয়।");
   try {
     const imageData = typeof req.body?.imageData === "string" ? req.body.imageData : "";
     const prompt = safeText(req.body?.prompt, 2000) || "ছবিটিতে কী দেখা যাচ্ছে? বিস্তারিতভাবে বর্ণনা করো।";
-    const match = imageData.match(/^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/]+={0,2})$/i);
-    if (!match) return sendError(res, 400, "PNG, JPEG অথবা WEBP ছবির সঠিক Base64 Data URL দিতে হবে।");
-    const imageBytes = Buffer.from(match[2], "base64");
-    if (!imageBytes.length || imageBytes.length > 1024 * 1024
-      || imageBytes.toString("base64").replace(/=+$/, "") !== match[2].replace(/=+$/, "")) {
-      return sendError(res, 400, "ছবির Base64 ডেটা সঠিক নয় অথবা ছবিটি ১ MB-এর বেশি।");
-    }
+    const image = parseVisionImageData(imageData, 1024 * 1024);
+    if (!image) return sendError(res, 400, "PNG, JPEG অথবা WEBP ছবির সঠিক Base64 Data URL দিতে হবে; ছবির আকার সর্বোচ্চ ১ MB।");
 
     const quota = await reserveMessage(req.user.uid, req.isAnonymous);
     if (!quota.allowed) {
@@ -2564,7 +2567,7 @@ app.post("/api/vision/analyze", requireUser, requireEnabledAPICategory("image-un
     for (const provider of enabled) {
       const providerStartedAt = Date.now();
       try {
-        const answer = await runVisionProvider(provider, imageData, match[1].toLowerCase(), prompt);
+        const answer = await runVisionProvider(provider, image, prompt);
         if (!answer) throw new Error("Vision provider returned an empty answer");
         try {
           await writeUniversalAPIProviderLog("image-understanding", {

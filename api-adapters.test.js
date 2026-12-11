@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { API_ADAPTERS, getAPIAdapterCatalog, getCategoryAdapterCatalog } from "./api-adapters.js";
 import { normalizeAllowedHosts, validateCustomRestURL, assertPublicCustomRestHost, extractCustomRestResult } from "./custom-rest-adapter.js";
 import { extractOpenAIImageResult, extractGeminiImageResult } from "./image-generation-adapter.js";
+import { parseVisionImageData, extractOpenAIVisionText, extractGeminiVisionText } from "./vision-adapter.js";
 const categories=["image-generation","image-understanding","video-generation","video-understanding","web-search","web-browsing","speech-to-text","text-to-speech","realtime-voice","pdf-document","ocr","translation","audio-understanding","music-generation","embeddings-vector","moderation","code-execution"];
 test("registry exposes all 17 non-chat capability categories",()=>assert.deepEqual(getAPIAdapterCatalog().map(x=>x.categoryId),categories));
 test("implemented adapters are available for supported category pairs",()=>{
@@ -44,4 +45,25 @@ test("Gemini native image response maps supported inline image parts",()=>{
  assert.equal(result.mimeType,"image/jpeg");
  assert.equal(result.revisedPrompt,"Generated image");
  assert.throws(()=>extractGeminiImageResult({candidates:[{content:{parts:[{inlineData:{mimeType:"text/html",data:encoded}}]}}]}));
+});
+
+test("Vision image parser accepts matching PNG/JPEG/WEBP signatures and rejects spoofed or oversized data",()=>{
+ const png=Buffer.from([137,80,78,71,13,10,26,10,0]);
+ const jpeg=Buffer.from([255,216,255,0,1]);
+ const webp=Buffer.from("RIFFxxxxWEBP");
+ for(const [mime,bytes] of [["image/png",png],["image/jpeg",jpeg],["image/webp",webp]]) {
+  const parsed=parseVisionImageData("data:"+mime+";base64,"+bytes.toString("base64"),1024);
+  assert.equal(parsed.mimeType,mime);
+  assert.deepEqual(parsed.buffer,bytes);
+ }
+ assert.equal(parseVisionImageData("data:image/png;base64,"+Buffer.from("not png").toString("base64")),null);
+ assert.equal(parseVisionImageData("data:image/svg+xml;base64,"+Buffer.from("<svg/>").toString("base64")),null);
+ assert.equal(parseVisionImageData("data:image/png;base64,"+png.toString("base64"),4),null);
+});
+test("Vision response extractors normalize OpenAI-compatible and Gemini text",()=>{
+ assert.equal(extractOpenAIVisionText({choices:[{message:{content:[{type:"text",text:"A "},{type:"text",text:"cat"}]}}]}),"A \ncat");
+ assert.equal(extractOpenAIVisionText({choices:[{message:{content:"A dog"}}]}),"A dog");
+ assert.equal(extractGeminiVisionText({candidates:[{content:{parts:[{text:"A "},{text:"bird"}]}}]}),"A \nbird");
+ assert.throws(()=>extractOpenAIVisionText({choices:[]}));
+ assert.throws(()=>extractGeminiVisionText({candidates:[]}));
 });
