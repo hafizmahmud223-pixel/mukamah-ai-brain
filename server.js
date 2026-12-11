@@ -1126,8 +1126,10 @@ function publicUniversalAPIProvider(provider, index, categoryId = "") {
     priority: Number.isInteger(provider.priority) ? provider.priority : index,
     hasApiKey: Boolean(provider.encryptedApiKey),
     connectionTestSupported: ["openai-compatible", "gemini-native", "anthropic-messages"].includes(provider.protocol),
-    executionStatus: ["image-understanding", "image-generation", "speech-to-text", "text-to-speech", "translation", "embeddings-vector", "moderation", "ocr"].includes(categoryId)
+    executionStatus: (
+      ["image-understanding", "image-generation", "speech-to-text", "text-to-speech", "translation", "embeddings-vector", "moderation", "ocr"].includes(categoryId)
       && provider.protocol === "openai-compatible"
+    ) || (categoryId === "image-understanding" && provider.protocol === "gemini-native")
       ? "available"
       : adapter?.status === "connectivity-only"
         ? "not-executable"
