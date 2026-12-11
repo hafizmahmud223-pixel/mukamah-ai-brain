@@ -54,7 +54,14 @@ const CATEGORY_ADAPTERS = Object.freeze({
 
 export function getCategoryAdapterCatalog(categoryId) {
   const ids = CATEGORY_ADAPTERS[categoryId] || [];
-  return ids.map(id => ({ ...API_ADAPTERS[id] }));
+  return ids.map(id => {
+    const adapter = { ...API_ADAPTERS[id] };
+    if (categoryId === "image-understanding" && id === "openai-compatible") {
+      adapter.status = "available";
+      adapter.note = "Image Understanding execution is available through the Vision route when the selected model supports image input.";
+    }
+    return adapter;
+  });
 }
 
 export function getAPIAdapterCatalog() {
