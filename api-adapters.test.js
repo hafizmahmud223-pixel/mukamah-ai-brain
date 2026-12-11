@@ -230,7 +230,7 @@ test("PDF Document adapter validates PDF data URL, signature, EOF and size",()=>
 
 test("PDF Document adapter safely bounds accompanying questions",()=>{
  assert.equal(validatePdfText("  Explain this PDF  "),"Explain this PDF");
- assert.equal(validatePdfText("a\\u0000b"),"ab");
+ assert.equal(validatePdfText("a" + String.fromCharCode(0) + "b"),"ab");
  assert.equal(validatePdfText("x".repeat(30),10).length,10);
  assert.equal(validatePdfText(null),"");
 });
