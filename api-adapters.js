@@ -60,6 +60,10 @@ export function getCategoryAdapterCatalog(categoryId) {
       adapter.status = "available";
       adapter.note = "Image Understanding execution is available through the Vision route when the selected model supports image input.";
     }
+    if (categoryId === "image-generation" && id === "openai-compatible") {
+      adapter.status = "available";
+      adapter.note = "Image Generation execution is available through the image generation route when the selected model supports image output.";
+    }
     return adapter;
   });
 }
