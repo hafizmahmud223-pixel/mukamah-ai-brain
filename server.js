@@ -1126,7 +1126,8 @@ function publicUniversalAPIProvider(provider, index, categoryId = "") {
     priority: Number.isInteger(provider.priority) ? provider.priority : index,
     hasApiKey: Boolean(provider.encryptedApiKey),
     connectionTestSupported: ["openai-compatible", "gemini-native", "anthropic-messages"].includes(provider.protocol),
-    executionStatus: categoryId === "image-understanding" && provider.protocol === "openai-compatible"
+    executionStatus: ["image-understanding", "image-generation"].includes(categoryId)
+      && provider.protocol === "openai-compatible"
       ? "available"
       : adapter?.status === "connectivity-only"
         ? "not-executable"
@@ -1362,6 +1363,117 @@ async function writeUniversalAPIProviderLog(categoryId, entry) {
       createdAt: admin.firestore.FieldValue.serverTimestamp()
     });
 }
+
+// IMAGE GENERATION: OpenAI-compatible image generation providers.
+app.post("/api/images/generate", requireUser, async (req, res) => {
+  const startedAt = Date.now();
+  if (!firebaseReady) return sendError(res, 503, "Image Generation database প্রস্তুত নয়।");
+  try {
+    const prompt = safeText(req.body?.prompt, 3000);
+    if (!prompt) return sendError(res, 400, "ছবি তৈরির জন্য একটি Prompt দিতে হবে।");
+    const allowedSizes = new Set(["1024x1024", "1024x1536", "1536x1024"]);
+    const size = allowedSizes.has(req.body?.size) ? req.body.size : "1024x1024";
+    const quota = await reserveMessage(req.user.uid, req.isAnonymous);
+    if (!quota.allowed) {
+      return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
+    }
+
+    const configSnap = await db.collection("adminSettings").doc("apiProviders_image-generation").get();
+    const config = configSnap.exists ? configSnap.data() : {};
+    const configured = Array.isArray(config?.providers) ? config.providers : [];
+    const enabled = configured.filter(provider =>
+      provider?.enabled === true
+      && provider?.protocol === "openai-compatible"
+      && provider?.encryptedApiKey
+      && provider?.baseURL
+      && provider?.model
+    );
+    const primaryId = safeText(config?.primaryProviderId, 64);
+    enabled.sort((a, b) => {
+      if (a.id === primaryId) return -1;
+      if (b.id === primaryId) return 1;
+      return (Number(a.priority) || 0) - (Number(b.priority) || 0);
+    });
+    if (!enabled.length) {
+      return sendError(res, 503, "Image Generation-এর জন্য OpenAI-compatible Image Provider চালু ও সংরক্ষণ করা হয়নি।");
+    }
+
+    let lastError = null;
+    for (const provider of enabled) {
+      const providerStartedAt = Date.now();
+      try {
+        const apiKey = decryptProviderApiKey(provider.encryptedApiKey);
+        const client = new OpenAI({
+          apiKey,
+          baseURL: provider.baseURL,
+          timeout: 60000,
+          maxRetries: 0
+        });
+        const result = await client.images.generate({
+          model: provider.model,
+          prompt,
+          size,
+          n: 1
+        });
+        const image = result?.data?.[0];
+        const imageUrl = typeof image?.url === "string" ? image.url : "";
+        const imageBase64 = typeof image?.b64_json === "string" ? image.b64_json : "";
+        if (!imageUrl && !imageBase64) throw new Error("Image provider returned no image");
+        try {
+          await writeUniversalAPIProviderLog("image-generation", {
+            providerId: provider.id,
+            providerName: safeText(provider.name, 80),
+            result: "success",
+            code: "IMAGE_GENERATION_OK",
+            message: "Image generated.",
+            durationMs: Date.now() - providerStartedAt,
+            testedBy: req.user.uid
+          });
+        } catch (logError) {
+          console.error("Image generation success log failed:", logError.message);
+        }
+        res.set("Cache-Control", "no-store");
+        return res.json({
+          ok: true,
+          image: imageBase64 ? "data:image/png;base64," + imageBase64 : imageUrl,
+          format: imageBase64 ? "data-url" : "url",
+          revisedPrompt: safeText(image?.revised_prompt, 3000) || null,
+          provider: safeText(provider.name, 80),
+          quota,
+          durationMs: Date.now() - startedAt
+        });
+      } catch (error) {
+        lastError = error;
+        const safeError = safeProviderTestError(error);
+        try {
+          await writeUniversalAPIProviderLog("image-generation", {
+            providerId: provider.id,
+            providerName: safeText(provider.name, 80),
+            result: "error",
+            code: safeError.code,
+            message: safeError.message,
+            status: Number(error?.status || error?.response?.status || 0) || null,
+            durationMs: Date.now() - providerStartedAt,
+            testedBy: req.user.uid
+          });
+        } catch (logError) {
+          console.error("Image generation error log failed:", logError.message);
+        }
+      }
+    }
+    const safeError = safeProviderTestError(lastError || new Error("No image provider responded"));
+    console.error("Image generation failed for all configured providers:", safeError.code);
+    return res.status(502).json({
+      ok: false,
+      code: safeError.code,
+      error: "ছবি তৈরি করা যায়নি। Provider Settings ও API Model যাচাই করে আবার চেষ্টা করো।",
+      durationMs: Date.now() - startedAt
+    });
+  } catch (error) {
+    console.error("Image generation request failed:", error.message);
+    return sendError(res, 500, "ছবি তৈরি করা যায়নি। কিছুক্ষণ পর আবার চেষ্টা করো।");
+  }
+});
 
 // IMAGE UNDERSTANDING: OpenAI-compatible vision providers only.
 app.post("/api/vision/analyze", requireUser, async (req, res) => {
