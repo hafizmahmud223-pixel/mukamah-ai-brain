@@ -1284,13 +1284,71 @@ function safeProviderTestError(error) {
   if (status === 404) return { code: "ENDPOINT_NOT_FOUND", message: "Models endpoint পাওয়া যায়নি। API Base URL যাচাই করো।" };
   if (status === 429) return { code: "RATE_LIMITED", message: "Provider rate limit দিয়েছে। কিছুক্ষণ পরে আবার চেষ্টা করো।" };
   if (status >= 500) return { code: "PROVIDER_ERROR", message: "Provider সার্ভারে সমস্যা হয়েছে। পরে আবার চেষ্টা করো।" };
-  if (error?.name === "APIConnectionTimeoutError" || error?.code === "ETIMEDOUT" || error?.code === "ECONNABORTED") {
+  if (error?.name === "APIConnectionTimeoutError" || error?.name === "AbortError" || error?.code === "ETIMEDOUT" || error?.code === "ECONNABORTED") {
     return { code: "TIMEOUT", message: "Provider নির্ধারিত সময়ে উত্তর দেয়নি।" };
   }
   if (error?.code === "ENOTFOUND" || error?.code === "ECONNREFUSED") {
     return { code: "CONNECTION_ERROR", message: "Provider host-এ সংযোগ করা যায়নি। API URL যাচাই করো।" };
   }
   return { code: "TEST_FAILED", message: "সংযোগ পরীক্ষা ব্যর্থ হয়েছে। API URL, Key ও Protocol যাচাই করো।" };
+}
+
+async function probeUniversalAPIProvider(provider, apiKey) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 12000);
+  try {
+    let endpoint;
+    const headers = { Accept: "application/json" };
+    if (provider.protocol === "openai-compatible") {
+      const client = new OpenAI({
+        apiKey,
+        baseURL: provider.baseURL,
+        timeout: 12000,
+        maxRetries: 0
+      });
+      await client.models.list();
+      return { message: "Models endpoint সফলভাবে উত্তর দিয়েছে।" };
+    }
+    const base = new URL(provider.baseURL);
+    if (provider.protocol === "gemini-native") {
+      if (!base.pathname.replace(/\\/$/, "").endsWith("/v1beta")) {
+        base.pathname = base.pathname.replace(/\\/$/, "") + "/v1beta";
+      }
+      base.pathname = base.pathname.replace(/\\/$/, "") + "/models";
+      base.searchParams.set("key", apiKey);
+      endpoint = base;
+    } else if (provider.protocol === "anthropic-messages") {
+      if (!base.pathname.replace(/\\/$/, "").endsWith("/v1")) {
+        base.pathname = base.pathname.replace(/\\/$/, "") + "/v1";
+      }
+      base.pathname = base.pathname.replace(/\\/$/, "") + "/models";
+      headers["x-api-key"] = apiKey;
+      headers["anthropic-version"] = "2023-06-01";
+      endpoint = base;
+    } else {
+      const error = new Error("Protocol probe is not supported");
+      error.code = "UNSUPPORTED_PROTOCOL";
+      throw error;
+    }
+    const response = await fetch(endpoint, {
+      method: "GET",
+      headers,
+      signal: controller.signal
+    });
+    if (!response.ok) {
+      const error = new Error("Provider probe failed");
+      error.status = response.status;
+      throw error;
+    }
+    return { message: "Provider Models endpoint সফলভাবে উত্তর দিয়েছে।" };
+  } catch (error) {
+    if (error.name === "AbortError") {
+      error.code = "ETIMEDOUT";
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 async function writeUniversalAPIProviderLog(categoryId, entry) {
@@ -1327,19 +1385,13 @@ app.post("/api/admin/api-providers/test", requireUser, requireOwner, async (req,
     const provider = providers.find(item => item.id === providerId);
     if (!provider) return sendError(res, 404, "এই Category-তে Provider পাওয়া যায়নি।");
     providerName = safeText(provider.name, 80);
-    if (provider.protocol !== "openai-compatible") {
-      return sendError(res, 400, "এই ধাপে শুধু openai-compatible Provider পরীক্ষা করা যাবে।");
+    if (!["openai-compatible", "gemini-native", "anthropic-messages"].includes(provider.protocol)) {
+      return sendError(res, 400, "এই Protocol-এর Connection Test এখনো সমর্থিত নয়।");
     }
     if (!provider.encryptedApiKey) return sendError(res, 400, "এই Provider-এর API Key সংরক্ষিত নেই।");
 
     const apiKey = decryptProviderApiKey(provider.encryptedApiKey);
-    const client = new OpenAI({
-      apiKey,
-      baseURL: provider.baseURL,
-      timeout: 12000,
-      maxRetries: 0
-    });
-    await client.models.list();
+    await probeUniversalAPIProvider(provider, apiKey);
 
     const durationMs = Date.now() - startedAt;
     await writeUniversalAPIProviderLog(categoryId, {
