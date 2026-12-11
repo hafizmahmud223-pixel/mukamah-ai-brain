@@ -2047,11 +2047,10 @@ app.post("/api/voice/session", requireUser, async (req, res) => {
   }
 });
 
-// VERTEX AI VIDEO GENERATION (Gemini Omni) and MUSIC GENERATION (Lyria).
+// GEMINI OMNI INTERACTIONS API (inline video) and VERTEX LYRIA 2 MUSIC GENERATION.
 app.post("/api/video/generate", requireUser, async (req, res) => {
   const startedAt = Date.now();
   if (!firebaseReady) return sendError(res, 503, "Video Generation database প্রস্তুত নয়।");
-  return sendError(res, 501, "Veo Video Generation এখনো সম্পূর্ণ নয়: Cloud Storage output ও long-running operation polling যুক্ত না হওয়া পর্যন্ত এটি চালু করা হবে না।");
   try {
     const prompt = safeText(req.body?.prompt, 3000);
     if (!prompt) return sendError(res, 400, "ভিডিও তৈরির জন্য Prompt দিতে হবে।");
@@ -2063,7 +2062,9 @@ app.post("/api/video/generate", requireUser, async (req, res) => {
     }
     const quota = await reserveMessage(req.user.uid, req.isAnonymous);
     if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
-    const providers = await getEnabledVertexProviders("video-generation");
+    const providers = (await getEnabledVertexProviders("video-generation")).filter(provider =>
+      ["gemini-omni-1.2-flash", "gemini-omni-1.1-flash-preview", "gemini-omni-flash-preview"].includes(provider.model)
+      && new URL(provider.baseURL).pathname.endsWith("/interactions"));
     if (!providers.length) return sendError(res, 503, "Video Generation-এর Vertex AI Service Account Provider চালু নেই।");
     let lastError;
     for (const provider of providers) {
