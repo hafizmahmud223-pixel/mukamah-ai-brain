@@ -2074,7 +2074,7 @@ app.post("/api/video/generate", requireUser, async (req, res) => {
       try {
         const endpoint = validateVertexEndpoint(provider.baseURL, "/models");
         const token = await getVertexAccessToken(provider);
-        const modelEndpoint = new URL(encodeURIComponent(provider.model) + ":predictLongRunning", endpoint.toString().replace(/\\/$/, "") + "/");
+        const modelEndpoint = new URL(encodeURIComponent(provider.model) + ":predictLongRunning", endpoint.toString().replace(/\/$/, "") + "/");
         const response = await fetch(modelEndpoint, {
           method: "POST",
           headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
@@ -2090,7 +2090,7 @@ app.post("/api/video/generate", requireUser, async (req, res) => {
         const payload = await response.json().catch(() => ({}));
         if (!response.ok) { const error = new Error("Vertex video generation failed"); error.status = response.status; throw error; }
         const operationName = safeText(payload?.name, 1200);
-        const expectedPrefix = endpoint.pathname.replace(/\\/$/, "") + "/" + provider.model + "/operations/";
+        const expectedPrefix = endpoint.pathname.replace(/\/$/, "") + "/" + provider.model + "/operations/";
         if (!operationName || !operationName.startsWith(expectedPrefix)) throw new Error("Veo returned an invalid operation name");
         await logCapability("video-generation", provider, "success", "VEO_VIDEO_QUEUED", "Veo video generation queued.", Date.now() - t, req.user.uid);
         res.set("Cache-Control", "no-store");
@@ -2119,10 +2119,10 @@ app.post("/api/video/status", requireUser, async (req, res) => {
       && new URL(provider.baseURL).pathname.endsWith("/models"));
     for (const provider of providers) {
       const endpoint = validateVertexEndpoint(provider.baseURL, "/models");
-      const prefix = endpoint.pathname.replace(/\\/$/, "") + "/" + provider.model + "/operations/";
+      const prefix = endpoint.pathname.replace(/\/$/, "") + "/" + provider.model + "/operations/";
       if (!operationName.startsWith(prefix) || operationName.length > prefix.length + 100) continue;
       const token = await getVertexAccessToken(provider);
-      const pollEndpoint = new URL(encodeURIComponent(provider.model) + ":fetchPredictOperation", endpoint.toString().replace(/\\/$/, "") + "/");
+      const pollEndpoint = new URL(encodeURIComponent(provider.model) + ":fetchPredictOperation", endpoint.toString().replace(/\/$/, "") + "/");
       const response = await fetch(pollEndpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
