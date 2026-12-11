@@ -1060,6 +1060,9 @@ app.put("/api/admin/api-categories", requireUser, requireOwner, async (req, res)
     if (!firebaseReady) return sendError(res, 503, "API Category Registry-এর database প্রস্তুত নয়।");
     const input = req.body || {};
     if (!Array.isArray(input.categories)) return sendError(res, 400, "API Category তালিকা সঠিক নয়।");
+    if (input.categories.length > 100) {
+      return sendError(res, 400, "সর্বোচ্চ ১০০টি API Category রাখা যাবে।");
+    }
 
     const ref = db.collection("adminSettings").doc("apiCategories");
     const existingSnap = await ref.get();
@@ -1103,13 +1106,26 @@ app.put("/api/admin/api-categories", requireUser, requireOwner, async (req, res)
       categories.forEach((category, index) => { category.sortOrder = index; });
     }
 
-    await ref.set({
+    // Remove orphaned provider documents when an owner deletes a category.
+    // This also removes encrypted credentials belonging only to that category.
+    const retainedIds = new Set(categories.map(category => category.id));
+    const removedIds = existing
+      .filter(category => category?.id && !retainedIds.has(category.id) && category.id !== "chat-text")
+      .map(category => category.id);
+    const batch = db.batch();
+    for (const removedId of removedIds) {
+      if (/^[a-zA-Z0-9_-]{1,64}$/.test(removedId)) {
+        batch.delete(db.collection("adminSettings").doc("apiProviders_" + removedId));
+      }
+    }
+    batch.set(ref, {
       categories,
       updatedAt: admin.firestore.FieldValue.serverTimestamp(),
       updatedBy: req.user.uid
     });
+    await batch.commit();
     res.set("Cache-Control", "no-store");
-    return res.json({ ok: true, categories });
+    return res.json({ ok: true, categories, removedProviderConfigs: removedIds.length });
   } catch (error) {
     console.error("Admin API categories write:", error.message);
     return sendError(res, 500, "API Category তালিকা সংরক্ষণ করা যায়নি।");
@@ -1204,6 +1220,9 @@ app.put("/api/admin/api-providers", requireUser, requireOwner, async (req, res) 
     if (!category) return sendError(res, 404, "API Category পাওয়া যায়নি।");
     if (!Array.isArray(input.providers)) {
       return sendError(res, 400, "API Provider তালিকা সঠিক নয়।");
+    }
+    if (input.providers.length > 20) {
+      return sendError(res, 400, "প্রতি Category-তে সর্বোচ্চ ২০টি Provider রাখা যাবে।");
     }
 
     const ref = db.collection("adminSettings").doc("apiProviders_" + categoryId);
