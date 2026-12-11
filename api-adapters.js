@@ -55,15 +55,21 @@ const CATEGORY_ADAPTERS = Object.freeze({
 function setCapabilityStatus(categoryId, id, adapter) {
   const openAIReady = id === "openai-compatible"
     && ["image-understanding", "image-generation", "speech-to-text", "text-to-speech", "translation", "embeddings-vector", "moderation", "ocr"].includes(categoryId);
-  const geminiVisionReady = id === "gemini-native" && categoryId === "image-understanding";
-  if (!openAIReady && !geminiVisionReady) return adapter;
+  const geminiReady = id === "gemini-native"
+    && ["image-understanding", "video-understanding", "web-search", "web-browsing", "pdf-document", "audio-understanding", "translation"].includes(categoryId);
+  if (!openAIReady && !geminiReady) return adapter;
   adapter.status = "available";
   const notes = {
     "image-understanding": "Image analysis endpoint available through OpenAI-compatible and Gemini native Vision protocols; selected model must support image input.",
-    "image-generation": "Image generation endpoint available; selected model must support image output.",
+    "image-generation": "Image generation endpoint available through OpenAI-compatible models that support image output.",
+    "video-understanding": "Gemini native video understanding endpoint available; selected model and file MIME type must be supported.",
+    "web-search": "Gemini native grounded search endpoint available; model must support Google Search tool.",
+    "web-browsing": "Gemini native URL context endpoint available; model must support URL Context tool.",
+    "pdf-document": "Gemini native document analysis endpoint available for PDF and text files.",
+    "audio-understanding": "Gemini native audio understanding endpoint available; selected model and audio format must be supported.",
     "speech-to-text": "Audio transcription endpoint available; selected model must support audio transcription.",
     "text-to-speech": "Speech generation endpoint available; selected model must support audio output.",
-    "translation": "Text translation endpoint available through chat completions.",
+    "translation": "Translation endpoint available through OpenAI-compatible chat completions or Gemini native generation.",
     "embeddings-vector": "Embedding endpoint available; selected model must support embeddings.",
     "moderation": "Moderation endpoint available; selected model/provider must expose the Moderations API.",
     "ocr": "OCR extraction endpoint available; selected model must support image input."
