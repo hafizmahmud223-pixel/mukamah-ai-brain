@@ -1150,8 +1150,10 @@ function publicUniversalAPIProvider(provider, index, categoryId = "") {
     executionStatus: (
       ["image-understanding", "image-generation", "speech-to-text", "text-to-speech", "translation", "embeddings-vector", "moderation", "ocr", "realtime-voice"].includes(categoryId)
       && provider.protocol === "openai-compatible"
-    ) || (["image-understanding", "video-understanding", "web-search", "web-browsing", "pdf-document", "audio-understanding", "translation"].includes(categoryId)
+    ) || (["image-understanding", "video-understanding", "web-search", "web-browsing", "pdf-document", "audio-understanding", "translation", "ocr"].includes(categoryId)
       && provider.protocol === "gemini-native")
+      || (["image-understanding", "pdf-document", "translation"].includes(categoryId)
+        && provider.protocol === "anthropic-messages")
       || (categoryId === "music-generation"
         && provider.protocol === "vertex-ai-service-account" && provider.model === "lyria-002")
       || (categoryId === "video-generation"
