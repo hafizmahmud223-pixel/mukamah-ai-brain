@@ -6,7 +6,7 @@ export function buildRealtimeClientSecretURL(baseURL) {
   const base = new URL(String(baseURL || ""));
   if (base.protocol !== "https:" || base.hostname !== "api.openai.com"
     || base.port || base.username || base.password || base.search || base.hash
-    || !base.pathname.replace(/\/$/, "").endsWith("/v1")) {
+    || !(base.pathname.endsWith("/") ? base.pathname.slice(0, -1) : base.pathname).endsWith("/v1")) {
     throw new Error("Realtime Voice requires the official OpenAI HTTPS /v1 endpoint");
   }
   base.pathname = base.pathname.replace(/\/$/, "") + "/realtime/client_secrets";
