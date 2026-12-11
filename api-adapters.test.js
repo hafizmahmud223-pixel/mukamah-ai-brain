@@ -2,10 +2,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { API_ADAPTERS, getAPIAdapterCatalog, getCategoryAdapterCatalog } from "./api-adapters.js";
 import { normalizeAllowedHosts, validateCustomRestURL, assertPublicCustomRestHost, extractCustomRestResult } from "./custom-rest-adapter.js";
+import { extractOpenAIImageResult, extractGeminiImageResult } from "./image-generation-adapter.js";
 const categories=["image-generation","image-understanding","video-generation","video-understanding","web-search","web-browsing","speech-to-text","text-to-speech","realtime-voice","pdf-document","ocr","translation","audio-understanding","music-generation","embeddings-vector","moderation","code-execution"];
 test("registry exposes all 17 non-chat capability categories",()=>assert.deepEqual(getAPIAdapterCatalog().map(x=>x.categoryId),categories));
 test("implemented adapters are available for supported category pairs",()=>{
- for(const [c,p] of [["image-generation","openai-compatible"],["image-understanding","anthropic-messages"],["pdf-document","gemini-native"],["ocr","gemini-native"],["web-search","gemini-native"],["video-understanding","gemini-native"],["video-generation","vertex-ai-service-account"],["music-generation","vertex-ai-service-account"],["code-execution","piston-sandbox"],["translation","custom-rest"],["embeddings-vector","custom-rest"],["moderation","custom-rest"]]) assert.equal(getCategoryAdapterCatalog(c).find(x=>x.id===p)?.status,"available",c+"/"+p);
+ for(const [c,p] of [["image-generation","openai-compatible"],["image-generation","gemini-native"],["image-understanding","anthropic-messages"],["pdf-document","gemini-native"],["ocr","gemini-native"],["web-search","gemini-native"],["video-understanding","gemini-native"],["video-generation","vertex-ai-service-account"],["music-generation","vertex-ai-service-account"],["code-execution","piston-sandbox"],["translation","custom-rest"],["embeddings-vector","custom-rest"],["moderation","custom-rest"]]) assert.equal(getCategoryAdapterCatalog(c).find(x=>x.id===p)?.status,"available",c+"/"+p);
 });
 test("Custom REST is executable only for Translation, Embeddings and Moderation",()=>{
  for(const c of categories) assert.equal(getCategoryAdapterCatalog(c).find(x=>x.id==="custom-rest").status,["translation","embeddings-vector","moderation"].includes(c)?"available":"connectivity-only");
@@ -27,4 +28,20 @@ test("custom REST response mappings validate all three schemas",()=>{
  assert.deepEqual(extractCustomRestResult({result:{flagged:true,categories:{spam:true}}},"moderation"),{flagged:true,categories:{spam:true},categoryScores:{}});
  assert.throws(()=>extractCustomRestResult({embedding:[1,"x"]},"embeddings-vector"));
  assert.throws(()=>extractCustomRestResult({flagged:"yes"},"moderation"));
+});
+
+test("OpenAI image response mapping validates base64 and HTTPS URLs",()=>{
+ const encoded=Buffer.from("png").toString("base64");
+ assert.equal(extractOpenAIImageResult({data:[{b64_json:encoded}]}).image,"data:image/png;base64,"+encoded);
+ assert.equal(extractOpenAIImageResult({data:[{url:"https://images.example.com/a.png"}]}).format,"url");
+ assert.throws(()=>extractOpenAIImageResult({data:[{url:"http://images.example.com/a.png"}]}));
+ assert.throws(()=>extractOpenAIImageResult({data:[{url:"https://user:pass@images.example.com/a.png"}]}));
+});
+test("Gemini native image response maps supported inline image parts",()=>{
+ const encoded=Buffer.from("image-bytes").toString("base64");
+ const result=extractGeminiImageResult({candidates:[{content:{parts:[{text:"Generated image"},{inlineData:{mimeType:"image/jpeg",data:encoded}}]}}]});
+ assert.equal(result.image,"data:image/jpeg;base64,"+encoded);
+ assert.equal(result.mimeType,"image/jpeg");
+ assert.equal(result.revisedPrompt,"Generated image");
+ assert.throws(()=>extractGeminiImageResult({candidates:[{content:{parts:[{inlineData:{mimeType:"text/html",data:encoded}}]}}]}));
 });

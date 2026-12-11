@@ -8,7 +8,7 @@ export const API_ADAPTERS = Object.freeze({
   "custom-rest": { id:"custom-rest", name:"Custom REST", status:"connectivity-only", probe:null, note:"Allowlisted HTTPS custom endpoints; execution schemas are supported for Translation, Embeddings and Moderation only." }
 });
 const CATEGORY_ADAPTERS = Object.freeze({
-  "image-generation":["openai-compatible","custom-rest"], "image-understanding":["openai-compatible","gemini-native","anthropic-messages","custom-rest"],
+  "image-generation":["openai-compatible","gemini-native","custom-rest"], "image-understanding":["openai-compatible","gemini-native","anthropic-messages","custom-rest"],
   "video-generation":["vertex-ai-service-account","custom-rest"], "video-understanding":["gemini-native","custom-rest"],
   "web-search":["gemini-native","custom-rest"], "web-browsing":["gemini-native","custom-rest"],
   "speech-to-text":["openai-compatible","custom-rest"], "text-to-speech":["openai-compatible","custom-rest"],
@@ -20,7 +20,7 @@ const CATEGORY_ADAPTERS = Object.freeze({
 });
 const READY = {
   "openai-compatible":["image-understanding","image-generation","speech-to-text","text-to-speech","translation","embeddings-vector","moderation","ocr","realtime-voice"],
-  "gemini-native":["image-understanding","video-understanding","web-search","web-browsing","pdf-document","audio-understanding","translation","ocr"],
+  "gemini-native":["image-generation","image-understanding","video-understanding","web-search","web-browsing","pdf-document","audio-understanding","translation","ocr"],
   "anthropic-messages":["image-understanding","pdf-document","translation"],
   "piston-sandbox":["code-execution"],
   "vertex-ai-service-account":["music-generation","video-generation"],
@@ -28,7 +28,7 @@ const READY = {
 };
 const NOTES = {
   "image-understanding":"Image analysis execution is available; selected model must support image input.",
-  "image-generation":"Image generation execution is available through compatible image-output models.",
+  "image-generation":"OpenAI-compatible image generation and Gemini native image-output models are supported.",
   "video-generation":"Veo 3.1 long-running video generation; configure Vertex AI service-account access.",
   "music-generation":"Vertex AI Lyria music generation; configure service-account access.",
   "video-understanding":"Gemini native video understanding; selected model and MIME type must be supported.",

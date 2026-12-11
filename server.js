@@ -6,6 +6,7 @@ import admin from "firebase-admin";
 import crypto from "node:crypto";
 import { getAPIAdapterCatalog, getCategoryAdapterCatalog } from "./api-adapters.js";
 import { normalizeAllowedHosts, validateCustomRestURL, assertPublicCustomRestHost, extractCustomRestResult, requestCustomRest } from "./custom-rest-adapter.js";
+import { extractOpenAIImageResult, extractGeminiImageResult } from "./image-generation-adapter.js";
 
 dotenv.config();
 
@@ -1151,7 +1152,7 @@ function publicUniversalAPIProvider(provider, index, categoryId = "") {
     executionStatus: (
       ["image-understanding", "image-generation", "speech-to-text", "text-to-speech", "translation", "embeddings-vector", "moderation", "ocr", "realtime-voice"].includes(categoryId)
       && provider.protocol === "openai-compatible"
-    ) || (["image-understanding", "video-understanding", "web-search", "web-browsing", "pdf-document", "audio-understanding", "translation", "ocr"].includes(categoryId)
+    ) || (["image-generation", "image-understanding", "video-understanding", "web-search", "web-browsing", "pdf-document", "audio-understanding", "translation", "ocr"].includes(categoryId)
       && provider.protocol === "gemini-native")
       || (["image-understanding", "pdf-document", "translation"].includes(categoryId)
         && provider.protocol === "anthropic-messages")
@@ -1682,7 +1683,7 @@ async function logCapability(categoryId, provider, result, code, message, durati
   }
 }
 
-// IMAGE GENERATION: OpenAI-compatible image generation providers.
+// IMAGE GENERATION: OpenAI-compatible and Gemini-native image providers.
 app.post("/api/images/generate", requireUser, requireEnabledAPICategory("image-generation"), async (req, res) => {
   const startedAt = Date.now();
   if (!firebaseReady) return sendError(res, 503, "Image Generation database প্রস্তুত নয়।");
@@ -1692,98 +1693,70 @@ app.post("/api/images/generate", requireUser, requireEnabledAPICategory("image-g
     const allowedSizes = new Set(["1024x1024", "1024x1536", "1536x1024"]);
     const size = allowedSizes.has(req.body?.size) ? req.body.size : "1024x1024";
     const quota = await reserveMessage(req.user.uid, req.isAnonymous);
-    if (!quota.allowed) {
-      return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
-    }
+    if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
 
     const configSnap = await db.collection("adminSettings").doc("apiProviders_image-generation").get();
     const config = configSnap.exists ? configSnap.data() : {};
     const configured = Array.isArray(config?.providers) ? config.providers : [];
-    const enabled = configured.filter(provider =>
-      provider?.enabled === true
-      && provider?.protocol === "openai-compatible"
-      && provider?.encryptedApiKey
-      && provider?.baseURL
-      && provider?.model
-    );
+    const enabled = configured.filter(provider => provider?.enabled === true
+      && ["openai-compatible", "gemini-native"].includes(provider?.protocol)
+      && provider?.encryptedApiKey && provider?.baseURL && provider?.model);
     const primaryId = safeText(config?.primaryProviderId, 64);
-    enabled.sort((a, b) => {
-      if (a.id === primaryId) return -1;
-      if (b.id === primaryId) return 1;
-      return (Number(a.priority) || 0) - (Number(b.priority) || 0);
-    });
-    if (!enabled.length) {
-      return sendError(res, 503, "Image Generation-এর জন্য OpenAI-compatible Image Provider চালু ও সংরক্ষণ করা হয়নি।");
-    }
+    enabled.sort((a, b) => a.id === primaryId ? -1 : b.id === primaryId ? 1
+      : (Number(a.priority) || 0) - (Number(b.priority) || 0));
+    if (!enabled.length) return sendError(res, 503, "Image Generation-এর জন্য OpenAI-compatible অথবা Gemini Native Image Provider চালু ও সংরক্ষণ করা হয়নি।");
 
     let lastError = null;
     for (const provider of enabled) {
       const providerStartedAt = Date.now();
       try {
-        const apiKey = decryptProviderApiKey(provider.encryptedApiKey);
-        const client = new OpenAI({
-          apiKey,
-          baseURL: provider.baseURL,
-          timeout: 60000,
-          maxRetries: 0
-        });
-        const result = await client.images.generate({
-          model: provider.model,
-          prompt,
-          size,
-          n: 1
-        });
-        const image = result?.data?.[0];
-        const imageUrl = typeof image?.url === "string" ? image.url : "";
-        const imageBase64 = typeof image?.b64_json === "string" ? image.b64_json : "";
-        if (!imageUrl && !imageBase64) throw new Error("Image provider returned no image");
-        try {
-          await writeUniversalAPIProviderLog("image-generation", {
-            providerId: provider.id,
-            providerName: safeText(provider.name, 80),
-            result: "success",
-            code: "IMAGE_GENERATION_OK",
-            message: "Image generated.",
-            durationMs: Date.now() - providerStartedAt,
-            testedBy: req.user.uid
+        let imageResult;
+        if (provider.protocol === "gemini-native") {
+          const apiKey = decryptProviderApiKey(provider.encryptedApiKey);
+          const base = versionedProviderBaseURL(provider.baseURL, "v1beta");
+          const model = safeText(provider.model, 120).replace(/^models\//, "");
+          const controller = new AbortController();
+          const timeout = setTimeout(() => controller.abort(), 90000);
+          try {
+            const response = await fetch(base + "/models/" + encodeURIComponent(model) + ":generateContent?key=" + encodeURIComponent(apiKey), {
+              method: "POST", headers: { "Content-Type": "application/json" },
+              redirect: "error", signal: controller.signal,
+              body: JSON.stringify({
+                contents: [{ role: "user", parts: [{ text: prompt }] }],
+                generationConfig: { responseModalities: ["TEXT", "IMAGE"] }
+              })
+            });
+            const payload = await response.json().catch(() => ({}));
+            if (!response.ok) { const error = new Error("Gemini image generation request failed"); error.status = response.status; throw error; }
+            imageResult = extractGeminiImageResult(payload);
+          } finally { clearTimeout(timeout); }
+        } else {
+          const client = new OpenAI({
+            apiKey: decryptProviderApiKey(provider.encryptedApiKey),
+            baseURL: provider.baseURL, timeout: 90000, maxRetries: 0
           });
-        } catch (logError) {
-          console.error("Image generation success log failed:", logError.message);
+          const result = await client.images.generate({ model: provider.model, prompt, size, n: 1 });
+          imageResult = extractOpenAIImageResult(result);
         }
+        await logCapability("image-generation", provider, "success", "IMAGE_GENERATION_OK",
+          "Image generated.", Date.now() - providerStartedAt, req.user.uid);
         res.set("Cache-Control", "no-store");
         return res.json({
-          ok: true,
-          image: imageBase64 ? "data:image/png;base64," + imageBase64 : imageUrl,
-          format: imageBase64 ? "data-url" : "url",
-          revisedPrompt: safeText(image?.revised_prompt, 3000) || null,
-          provider: safeText(provider.name, 80),
-          quota,
-          durationMs: Date.now() - startedAt
+          ok: true, image: imageResult.image, format: imageResult.format,
+          mimeType: imageResult.mimeType, revisedPrompt: imageResult.revisedPrompt || null,
+          provider: safeText(provider.name, 80), quota, durationMs: Date.now() - startedAt
         });
       } catch (error) {
         lastError = error;
         const safeError = safeProviderTestError(error);
-        try {
-          await writeUniversalAPIProviderLog("image-generation", {
-            providerId: provider.id,
-            providerName: safeText(provider.name, 80),
-            result: "error",
-            code: safeError.code,
-            message: safeError.message,
-            status: Number(error?.status || error?.response?.status || 0) || null,
-            durationMs: Date.now() - providerStartedAt,
-            testedBy: req.user.uid
-          });
-        } catch (logError) {
-          console.error("Image generation error log failed:", logError.message);
-        }
+        await logCapability("image-generation", provider, "error", safeError.code, safeError.message,
+          Date.now() - providerStartedAt, req.user.uid, Number(error?.status || error?.response?.status || 0) || null);
       }
     }
     const safeError = safeProviderTestError(lastError || new Error("No image provider responded"));
     console.error("Image generation failed for all configured providers:", safeError.code);
     return res.status(502).json({
-      ok: false,
-      code: safeError.code,
+      ok: false, code: safeError.code,
       error: "ছবি তৈরি করা যায়নি। Provider Settings ও API Model যাচাই করে আবার চেষ্টা করো।",
       durationMs: Date.now() - startedAt
     });
