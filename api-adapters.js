@@ -74,15 +74,16 @@ function setCapabilityStatus(categoryId, id, adapter) {
   const anthropicReady = id === "anthropic-messages"
     && ["image-understanding", "pdf-document", "translation"].includes(categoryId);
   const pistonReady = id === "piston-sandbox" && categoryId === "code-execution";
-  // Lyria 2 has a synchronous predict adapter. Veo requires Cloud Storage
-  // output plus long-running operation polling, which is not implemented yet.
+  // Gemini Omni uses the documented Interactions API with inline video delivery.
+  // Veo's separate long-running predict API is not implemented by this adapter.
   const vertexReady = id === "vertex-ai-service-account"
-    && categoryId === "music-generation";
+    && ["video-generation", "music-generation"].includes(categoryId);
   if (!openAIReady && !geminiReady && !anthropicReady && !vertexReady && !pistonReady) return adapter;
   adapter.status = "available";
   const notes = {
     "image-understanding": "Image analysis endpoint available through OpenAI-compatible, Gemini native and Anthropic Messages protocols; selected model must support image input.",
     "image-generation": "Image generation endpoint available through OpenAI-compatible models that support image output.",
+    "video-generation": "Gemini Omni Interactions API available with inline video delivery; use /v1beta1/projects/{project}/locations/global/interactions and a supported Gemini Omni model. Veo long-running generation is separate and not included.",
     "music-generation": "Vertex AI Lyria 2 predict endpoint available; configure a regional Vertex /v1/projects/{project}/locations/{location}/publishers/google/models base URL and model lyria-002.",
     "video-understanding": "Gemini native video understanding endpoint available; selected model and file MIME type must be supported.",
     "web-search": "Gemini native grounded search endpoint available; model must support Google Search tool.",
