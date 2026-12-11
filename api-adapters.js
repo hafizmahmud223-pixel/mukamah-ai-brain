@@ -47,7 +47,7 @@ export const API_ADAPTERS = Object.freeze({
 });
 
 const CATEGORY_ADAPTERS = Object.freeze({
-  "image-generation": ["openai-compatible", "gemini-native", "custom-rest"],
+  "image-generation": ["openai-compatible", "custom-rest"],
   "image-understanding": ["openai-compatible", "gemini-native", "anthropic-messages", "custom-rest"],
   "video-generation": ["vertex-ai-service-account", "custom-rest"],
   "video-understanding": ["gemini-native", "custom-rest"],
@@ -56,10 +56,10 @@ const CATEGORY_ADAPTERS = Object.freeze({
   "speech-to-text": ["openai-compatible", "custom-rest"],
   "text-to-speech": ["openai-compatible", "custom-rest"],
   "realtime-voice": ["openai-compatible", "custom-rest"],
-  "pdf-document": ["openai-compatible", "gemini-native", "anthropic-messages", "custom-rest"],
+  "pdf-document": ["gemini-native", "anthropic-messages", "custom-rest"],
   "ocr": ["openai-compatible", "gemini-native", "custom-rest"],
   "translation": ["openai-compatible", "gemini-native", "anthropic-messages", "custom-rest"],
-  "audio-understanding": ["openai-compatible", "gemini-native", "custom-rest"],
+  "audio-understanding": ["gemini-native", "custom-rest"],
   "music-generation": ["vertex-ai-service-account", "custom-rest"],
   "embeddings-vector": ["openai-compatible", "custom-rest"],
   "moderation": ["openai-compatible", "custom-rest"],
