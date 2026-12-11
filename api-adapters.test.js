@@ -14,6 +14,7 @@ import { parseOCRImageData, extractOCROpenAIText, extractOCRGeminiText } from ".
 import { normalizeTranslationInput, normalizeTranslationTarget, buildTranslationPrompt, extractTranslationText } from "./translation-adapter.js";
 import { normalizeEmbeddingInput, extractEmbeddingResult } from "./embedding-adapter.js";
 import { normalizeModerationInput, extractModerationResult } from "./moderation-adapter.js";
+import { normalizeCodeExecutionRequest, extractCodeExecutionResult } from "./code-execution-adapter.js";
 const categories=["image-generation","image-understanding","video-generation","video-understanding","web-search","web-browsing","speech-to-text","text-to-speech","realtime-voice","pdf-document","ocr","translation","audio-understanding","music-generation","embeddings-vector","moderation","code-execution"];
 test("registry exposes all 17 non-chat capability categories",()=>assert.deepEqual(getAPIAdapterCatalog().map(x=>x.categoryId),categories));
 test("implemented adapters are available for supported category pairs",()=>{
@@ -381,4 +382,29 @@ test("Moderation results strictly validate flags, categories and score ranges",(
  assert.throws(()=>extractModerationResult({results:[{flagged:false,categories:{spam:"yes"},category_scores:{}}]},1));
  assert.throws(()=>extractModerationResult({results:[{flagged:false,categories:{},category_scores:{spam:1.2}}]},1));
  assert.throws(()=>extractModerationResult({results:[]},1));
+});
+
+
+test("Code Execution request validation rejects malformed and oversized inputs",()=>{
+ const valid=normalizeCodeExecutionRequest({language:"python",version:"3.12.0",code:"print('hello')",stdin:"input",args:["--flag"]});
+ assert.deepEqual(valid,{language:"python",version:"3.12.0",code:"print('hello')",stdin:"input",args:["--flag"]});
+ assert.throws(()=>normalizeCodeExecutionRequest(null));
+ assert.throws(()=>normalizeCodeExecutionRequest({language:"python",version:"3.12",code:" "}));
+ assert.throws(()=>normalizeCodeExecutionRequest({language:"python",version:"3.12",code:"x".repeat(30001)}));
+ assert.throws(()=>normalizeCodeExecutionRequest({language:"python",version:"3.12",code:"x",stdin:"x".repeat(5001)}));
+ assert.throws(()=>normalizeCodeExecutionRequest({language:"python",version:"3.12",code:"x",args:Array(21).fill("a")}));
+ assert.throws(()=>normalizeCodeExecutionRequest({language:"python",version:"3.12",code:"x",args:[1]}));
+ assert.throws(()=>normalizeCodeExecutionRequest({language:"python",version:"3.12",code:"x",args:["bad\\narg"]}));
+ assert.throws(()=>normalizeCodeExecutionRequest({language:"python;rm",version:"3.12",code:"x"}));
+});
+test("Code Execution response normalization bounds output and rejects malformed fields",()=>{
+ const request={language:"python",version:"3.12"};
+ const result=extractCodeExecutionResult({language:"python",version:"3.12",run:{stdout:"ok",stderr:"",output:"ok",code:0}},request);
+ assert.equal(result.stdout,"ok");
+ assert.equal(result.exitCode,0);
+ assert.equal(extractCodeExecutionResult({run:{stdout:"x".repeat(15000),code:0}},request).stdout.length,12000);
+ assert.throws(()=>extractCodeExecutionResult({run:{stdout:1,code:0}},request));
+ assert.throws(()=>extractCodeExecutionResult({run:{stdout:"x",code:999}},request));
+ assert.throws(()=>extractCodeExecutionResult({run:{stdout:"x",code:0},compile:"invalid"},request));
+ assert.throws(()=>extractCodeExecutionResult({},request));
 });

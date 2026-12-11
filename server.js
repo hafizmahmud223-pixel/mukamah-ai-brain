@@ -18,6 +18,7 @@ import { parseOCRImageData, extractOCROpenAIText, extractOCRGeminiText } from ".
 import { normalizeTranslationInput, normalizeTranslationTarget, buildTranslationPrompt, extractTranslationText } from "./translation-adapter.js";
 import { normalizeEmbeddingInput, extractEmbeddingResult } from "./embedding-adapter.js";
 import { normalizeModerationInput, extractModerationResult } from "./moderation-adapter.js";
+import { normalizeCodeExecutionRequest, extractCodeExecutionResult } from "./code-execution-adapter.js";
 
 dotenv.config();
 
@@ -1998,15 +1999,13 @@ app.post("/api/code/execute", requireUser, requireEnabledAPICategory("code-execu
   const startedAt = Date.now();
   if (!firebaseReady) return sendError(res, 503, "Code Execution database প্রস্তুত নয়।");
   try {
-    const language = safeText(req.body?.language, 40);
-    const version = safeText(req.body?.version, 40);
-    const code = typeof req.body?.code === "string" ? req.body.code : "";
-    const stdin = typeof req.body?.stdin === "string" ? req.body.stdin.slice(0, 5000) : "";
-    const args = Array.isArray(req.body?.args) ? req.body.args.slice(0, 20).map(v => safeText(v, 100)) : [];
-    if (!/^[a-zA-Z0-9_+-]{1,40}$/.test(language) || !/^[a-zA-Z0-9.*+_-]{1,40}$/.test(version)) {
-      return sendError(res, 400, "সঠিক Programming Language ও Runtime Version দিতে হবে।");
+    let executionRequest;
+    try {
+      executionRequest = normalizeCodeExecutionRequest(req.body);
+    } catch {
+      return sendError(res, 400, "Programming Language, Runtime, Code, Standard Input অথবা Arguments সঠিক নয়।");
     }
-    if (!code.trim() || code.length > 30000) return sendError(res, 400, "Code ১ থেকে ৩০,০০০ অক্ষরের মধ্যে হতে হবে।");
+    const { language, version, code, stdin, args } = executionRequest;
     const quota = await reserveMessage(req.user.uid, req.isAnonymous);
     if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
     const providers = await getEnabledCodeProviders();
@@ -2030,21 +2029,7 @@ app.post("/api/code/execute", requireUser, requireEnabledAPICategory("code-execu
         });
         const result = await response.json().catch(() => ({}));
         if (!response.ok) { const error = new Error("Sandbox execution request failed"); error.status = response.status; throw error; }
-        const run = result?.run;
-        if (!run || typeof run !== "object") throw new Error("Sandbox returned an invalid execution result");
-        const output = {
-          language: safeText(result.language, 40) || language,
-          version: safeText(result.version, 40) || version,
-          stdout: safeText(run.stdout, 12000), stderr: safeText(run.stderr, 12000),
-          output: safeText(run.output, 12000),
-          exitCode: Number.isInteger(run.code) ? run.code : null,
-          signal: safeText(run.signal, 40) || null,
-          compile: result.compile ? {
-            stdout: safeText(result.compile.stdout, 6000),
-            stderr: safeText(result.compile.stderr, 6000),
-            exitCode: Number.isInteger(result.compile.code) ? result.compile.code : null
-          } : null
-        };
+        const output = extractCodeExecutionResult(result, executionRequest);
         await logCapability("code-execution", provider, "success", "CODE_EXECUTED", "Sandbox execution completed.", Date.now() - t, req.user.uid);
         res.set("Cache-Control", "no-store");
         return res.json({ ok: true, result: output, provider: safeText(provider.name, 80), quota, durationMs: Date.now() - startedAt });

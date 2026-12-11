@@ -42,7 +42,7 @@ const NOTES = {
   "translation":"Translation execution available through configured providers.",
   "embeddings-vector":"Embedding generation; vector response is validated.",
   "moderation":"Moderation inputs are bounded and provider category scores are normalized and range-checked.",
-  "code-execution":"Piston isolated code execution; authorized runner required.",
+  "code-execution":"Piston isolated code execution with strict bounded request and response validation; authorized runner required.",
   "ocr":"OCR extraction through supported vision models."
 };
 function setCapabilityStatus(categoryId,id,adapter) {
