@@ -1205,8 +1205,9 @@ app.put("/api/admin/api-providers", requireUser, requireOwner, async (req, res) 
       if (!name || !model || typeof item.enabled !== "boolean") {
         return sendError(res, 400, "Provider-এর নাম, Model ও Enabled অবস্থা দিতে হবে।");
       }
-      if (protocol !== "openai-compatible") {
-        return sendError(res, 400, "এই ধাপে openai-compatible Protocol সমর্থিত।");
+      const supportedAdapterIds = getCategoryAdapterCatalog(categoryId).map(adapter => adapter.id);
+      if (!supportedAdapterIds.includes(protocol)) {
+        return sendError(res, 400, "এই Category-এর জন্য নির্বাচিত Protocol সমর্থিত নয়। API Adapter তালিকা দেখে নির্বাচন করো।");
       }
 
       let baseURL;
