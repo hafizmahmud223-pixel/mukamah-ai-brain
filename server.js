@@ -1249,8 +1249,9 @@ app.put("/api/admin/api-providers", requireUser, requireOwner, async (req, res) 
           return sendError(res, 503, "API Key এনক্রিপশনের ব্যবস্থা প্রস্তুত নয়।");
         }
       }
-      if (!encryptedApiKey) {
-        return sendError(res, 400, "প্রতিটি Provider সংরক্ষণের জন্য API Key দিতে হবে।");
+      // Piston-compatible public runners may be configured without a token.
+      if (!encryptedApiKey && protocol !== "piston-sandbox") {
+        return sendError(res, 400, "এই Provider সংরক্ষণের জন্য API Key বা Service Account দিতে হবে।");
       }
 
       providers.push({
@@ -1268,8 +1269,11 @@ app.put("/api/admin/api-providers", requireUser, requireOwner, async (req, res) 
     const primaryProviderId = safeText(input.primaryProviderId, 64);
     if (primaryProviderId) {
       const primary = providers.find(provider => provider.id === primaryProviderId);
-      if (!primary || !primary.enabled || !primary.encryptedApiKey) {
-        return sendError(res, 400, "Primary Provider চালু থাকতে হবে এবং API Key সংরক্ষিত থাকতে হবে।");
+      const primaryHasCredential = primary && (
+        primary.protocol === "piston-sandbox" || Boolean(primary.encryptedApiKey)
+      );
+      if (!primary || !primary.enabled || !primaryHasCredential) {
+        return sendError(res, 400, "Primary Provider চালু থাকতে হবে এবং প্রয়োজনীয় Credential সংরক্ষিত থাকতে হবে।");
       }
     }
 

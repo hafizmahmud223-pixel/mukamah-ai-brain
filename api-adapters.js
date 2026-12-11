@@ -102,7 +102,8 @@ function setCapabilityStatus(categoryId, id, adapter) {
 }
 
 export function getCategoryAdapterCatalog(categoryId) {
-  const ids = CATEGORY_ADAPTERS[categoryId] || [];
+  // Owner-created categories remain configurable through the generic REST profile.
+  const ids = CATEGORY_ADAPTERS[categoryId] || ["custom-rest"];
   return ids.map(id => setCapabilityStatus(categoryId, id, { ...API_ADAPTERS[id] }));
 }
 
