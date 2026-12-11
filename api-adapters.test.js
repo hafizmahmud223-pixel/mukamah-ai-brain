@@ -4,6 +4,7 @@ import { API_ADAPTERS, getAPIAdapterCatalog, getCategoryAdapterCatalog } from ".
 import { normalizeAllowedHosts, validateCustomRestURL, assertPublicCustomRestHost, extractCustomRestResult } from "./custom-rest-adapter.js";
 import { extractOpenAIImageResult, extractGeminiImageResult } from "./image-generation-adapter.js";
 import { parseVisionImageData, extractOpenAIVisionText, extractGeminiVisionText } from "./vision-adapter.js";
+import { videoOperationDocId, isValidVeoOperationName, normalizeGcsPrefix, isGcsUriWithinPrefix, extractVeoVideoResult, readResponseBytesLimited } from "./video-generation-adapter.js";
 const categories=["image-generation","image-understanding","video-generation","video-understanding","web-search","web-browsing","speech-to-text","text-to-speech","realtime-voice","pdf-document","ocr","translation","audio-understanding","music-generation","embeddings-vector","moderation","code-execution"];
 test("registry exposes all 17 non-chat capability categories",()=>assert.deepEqual(getAPIAdapterCatalog().map(x=>x.categoryId),categories));
 test("implemented adapters are available for supported category pairs",()=>{
@@ -66,4 +67,41 @@ test("Vision response extractors normalize OpenAI-compatible and Gemini text",()
  assert.equal(extractGeminiVisionText({candidates:[{content:{parts:[{text:"A "},{text:"bird"}]}}]}),"A \nbird");
  assert.throws(()=>extractOpenAIVisionText({choices:[]}));
  assert.throws(()=>extractGeminiVisionText({candidates:[]}));
+});
+
+test("Veo operation names are strictly scoped to the configured model endpoint",()=>{
+ const path="/v1/projects/demo/locations/us-central1/publishers/google/models";
+ const valid=path+"/veo-3.1-generate-001/operations/op_123-abc";
+ assert.equal(isValidVeoOperationName(valid,path,"veo-3.1-generate-001"),true);
+ assert.equal(isValidVeoOperationName(valid+"/extra",path,"veo-3.1-generate-001"),false);
+ assert.equal(isValidVeoOperationName(valid,path,"veo-3.1-fast-generate-001"),false);
+ assert.equal(isValidVeoOperationName(path+"/veo-3.1-generate-001/operations/../x",path,"veo-3.1-generate-001"),false);
+ assert.equal(videoOperationDocId(valid).length,64);
+ assert.equal(videoOperationDocId(valid),videoOperationDocId(valid));
+});
+
+test("Veo output validates MP4 MIME, strict base64, size and GCS URI",()=>{
+ const encoded=Buffer.from("small video").toString("base64");
+ assert.equal(extractVeoVideoResult({response:{videos:[{mimeType:"video/mp4",bytesBase64Encoded:encoded}]}}).videoData,"data:video/mp4;base64,"+encoded);
+ assert.equal(extractVeoVideoResult({response:{videos:[{gcsUri:"gs://mukamah-video-bucket/jobs/out.mp4"}]}}).videoUri,"gs://mukamah-video-bucket/jobs/out.mp4");
+ assert.throws(()=>extractVeoVideoResult({response:{videos:[{mimeType:"text/html",bytesBase64Encoded:encoded}]}}));
+ assert.throws(()=>extractVeoVideoResult({response:{videos:[{bytesBase64Encoded:"not base64!"}]}}));
+ assert.throws(()=>extractVeoVideoResult({response:{videos:[{bytesBase64Encoded:Buffer.alloc(20).toString("base64")}] }},10));
+ assert.throws(()=>extractVeoVideoResult({response:{videos:[{gcsUri:"gs://bucket/../secret.mp4"}]}}));
+});
+
+test("GCS download URI must remain inside the exact configured bucket folder",()=>{
+ const prefix=normalizeGcsPrefix("gs://mukamah-video-bucket/mukamah-videos/");
+ assert.equal(prefix,"gs://mukamah-video-bucket/mukamah-videos/");
+ assert.equal(normalizeGcsPrefix("gs://bucket/folder/../"),"");
+ assert.equal(isGcsUriWithinPrefix("gs://mukamah-video-bucket/mukamah-videos/job/out.mp4",prefix),true);
+ assert.equal(isGcsUriWithinPrefix("gs://mukamah-video-bucket/mukamah-videos-evil/out.mp4",prefix),false);
+ assert.equal(isGcsUriWithinPrefix("gs://other-bucket/mukamah-videos/out.mp4",prefix),false);
+ assert.equal(isGcsUriWithinPrefix("gs://mukamah-video-bucket/mukamah-videos/../secret.mp4",prefix),false);
+});
+
+test("video provider response reader enforces streaming byte limits",async()=>{
+ const response=new Response(new Uint8Array([1,2,3]));
+ assert.deepEqual([...await readResponseBytesLimited(response,3)],[1,2,3]);
+ await assert.rejects(readResponseBytesLimited(new Response(new Uint8Array([1,2,3,4])),3),/size limit/);
 });

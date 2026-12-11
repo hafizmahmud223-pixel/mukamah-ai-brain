@@ -8,6 +8,7 @@ import { getAPIAdapterCatalog, getCategoryAdapterCatalog } from "./api-adapters.
 import { normalizeAllowedHosts, validateCustomRestURL, assertPublicCustomRestHost, extractCustomRestResult, requestCustomRest } from "./custom-rest-adapter.js";
 import { extractOpenAIImageResult, extractGeminiImageResult } from "./image-generation-adapter.js";
 import { parseVisionImageData, extractOpenAIVisionText, extractGeminiVisionText } from "./vision-adapter.js";
+import { videoOperationDocId, isValidVeoOperationName, normalizeGcsPrefix, isGcsUriWithinPrefix, extractVeoVideoResult, readJsonResponseLimited, readResponseBytesLimited } from "./video-generation-adapter.js";
 
 dotenv.config();
 
@@ -2116,13 +2117,13 @@ app.post("/api/video/generate", requireUser, requireEnabledAPICategory("video-ge
     const aspectRatio = ["9:16", "16:9"].includes(req.body?.aspectRatio) ? req.body.aspectRatio : "16:9";
     const durationSeconds = [4, 6, 8].includes(Number(req.body?.durationSeconds)) ? Number(req.body.durationSeconds) : 8;
     const sampleCount = Math.min(4, Math.max(1, Number.isInteger(Number(req.body?.sampleCount)) ? Number(req.body.sampleCount) : 1));
-    const storageUri = safeText(process.env.VERTEX_VIDEO_STORAGE_URI, 1000).startsWith("gs://") ? safeText(process.env.VERTEX_VIDEO_STORAGE_URI, 1000) : "";
-    const quota = await reserveMessage(req.user.uid, req.isAnonymous);
-    if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
+    const storageUri = normalizeGcsPrefix(process.env.VERTEX_VIDEO_STORAGE_URI);
     const providers = (await getEnabledVertexProviders("video-generation")).filter(provider =>
       ["veo-3.1-generate-001", "veo-3.1-fast-generate-001"].includes(provider.model)
       && new URL(provider.baseURL).pathname.endsWith("/models"));
     if (!providers.length) return sendError(res, 503, "Video Generation-এর Vertex AI Service Account Provider চালু নেই।");
+    const quota = await reserveMessage(req.user.uid, req.isAnonymous);
+    if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
     let lastError;
     for (const provider of providers) {
       const t = Date.now();
@@ -2142,11 +2143,15 @@ app.post("/api/video/generate", requireUser, requireEnabledAPICategory("video-ge
           }),
           signal: AbortSignal.timeout(240000)
         });
-        const payload = await response.json().catch(() => ({}));
+        const payload = await readJsonResponseLimited(response, 1024 * 1024);
         if (!response.ok) { const error = new Error("Vertex video generation failed"); error.status = response.status; throw error; }
         const operationName = safeText(payload?.name, 1200);
-        const expectedPrefix = endpoint.pathname.replace(/\/$/, "") + "/" + provider.model + "/operations/";
-        if (!operationName || !operationName.startsWith(expectedPrefix)) throw new Error("Veo returned an invalid operation name");
+        if (!isValidVeoOperationName(operationName, endpoint.pathname, provider.model)) throw new Error("Veo returned an invalid operation name");
+        const operationRef = db.collection("videoOperations").doc(videoOperationDocId(operationName));
+        await operationRef.create({
+          uid: req.user.uid, providerId: provider.id, model: provider.model, operationName, status: "queued",
+          createdAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp()
+        });
         await logCapability("video-generation", provider, "success", "VEO_VIDEO_QUEUED", "Veo video generation queued.", Date.now() - t, req.user.uid);
         res.set("Cache-Control", "no-store");
         return res.status(202).json({ ok: true, status: "queued", operationName, provider: safeText(provider.name, 80), quota });
@@ -2169,46 +2174,44 @@ app.post("/api/video/status", requireUser, requireEnabledAPICategory("video-gene
   try {
     const operationName = safeText(req.body?.operationName, 1200);
     if (!operationName) return sendError(res, 400, "Operation Name দিতে হবে।");
-    const providers = (await getEnabledVertexProviders("video-generation")).filter(provider =>
-      ["veo-3.1-generate-001", "veo-3.1-fast-generate-001"].includes(provider.model)
-      && new URL(provider.baseURL).pathname.endsWith("/models"));
-    for (const provider of providers) {
-      const endpoint = validateVertexEndpoint(provider.baseURL, "/models");
-      const prefix = endpoint.pathname.replace(/\/$/, "") + "/" + provider.model + "/operations/";
-      if (!operationName.startsWith(prefix) || operationName.length > prefix.length + 100) continue;
+    const operationRef = db.collection("videoOperations").doc(videoOperationDocId(operationName));
+    const operationSnap = await operationRef.get();
+    if (!operationSnap.exists || operationSnap.data()?.uid !== req.user.uid) return sendError(res, 404, "এই Video Operation পাওয়া যায়নি।");
+    const operationData = operationSnap.data();
+    if (operationData.status === "failed") return res.json({ ok: true, status: "failed", operationName });
+    const providers = await getEnabledVertexProviders("video-generation");
+    const provider = providers.find(item => item.id === operationData.providerId && item.model === operationData.model);
+    if (!provider) return sendError(res, 503, "এই Video Operation-এর Provider বর্তমানে চালু নেই।");
+    const endpoint = validateVertexEndpoint(provider.baseURL, "/models");
+    if (!isValidVeoOperationName(operationName, endpoint.pathname, provider.model)) return sendError(res, 400, "Operation Name সঠিক নয়।");
       const token = await getVertexAccessToken(provider);
       const pollEndpoint = new URL(endpoint.origin + endpoint.pathname.replace(/\/$/, "") + "/" + encodeURIComponent(provider.model) + ":fetchPredictOperation");
       const response = await fetch(pollEndpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
-        body: JSON.stringify({ operationName }),
-        signal: AbortSignal.timeout(45000)
+        method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
+        body: JSON.stringify({ operationName }), redirect: "error", signal: AbortSignal.timeout(45000)
       });
-      const payload = await response.json().catch(() => ({}));
+      const payload = await readJsonResponseLimited(response, 24 * 1024 * 1024);
       if (!response.ok) { const error = new Error("Veo operation polling failed"); error.status = response.status; throw error; }
-      if (payload?.error) return res.status(502).json({ ok: false, status: "failed", error: safeText(payload.error.message, 500) || "Video generation failed." });
+      if (payload?.error) {
+        await operationRef.set({ status: "failed", updatedAt: admin.firestore.FieldValue.serverTimestamp() }, { merge: true });
+        return res.status(502).json({ ok: false, status: "failed", error: "ভিডিও তৈরি করতে Provider সমস্যা জানিয়েছে।" });
+      }
       if (payload?.done !== true) {
+        await operationRef.set({ status: "running", lastPolledAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp() }, { merge: true });
         res.set("Cache-Control", "no-store");
         return res.json({ ok: true, status: "running", operationName });
       }
-      const videos = Array.isArray(payload?.response?.videos) ? payload.response.videos : [];
-      const video = videos[0];
-      if (!video) return res.status(502).json({ ok: false, status: "failed", error: "Veo কোনো ভিডিও ফেরত দেয়নি।" });
-      const result = { ok: true, status: "completed", mimeType: video.mimeType || "video/mp4", operationName };
-      if (typeof video.bytesBase64Encoded === "string") {
-        const bytes = Buffer.from(video.bytesBase64Encoded, "base64");
-        if (!bytes.length || bytes.length > 16 * 1024 * 1024) return sendError(res, 502, "Generated video exceeds the 16 MB response limit.");
-        result.videoData = "data:video/mp4;base64," + bytes.toString("base64");
-      } else if (typeof video.gcsUri === "string" && video.gcsUri.startsWith("gs://")) {
-        result.videoUri = video.gcsUri;
-      } else return res.status(502).json({ ok: false, status: "failed", error: "Veo response-এ সমর্থিত video output পাওয়া যায়নি।" });
-
-
+      const video = extractVeoVideoResult(payload);
+      const result = { ok: true, status: "completed", mimeType: video.mimeType, operationName };
+      if (video.videoData) result.videoData = video.videoData;
+      if (video.videoUri) result.videoUri = video.videoUri;
+      await operationRef.set({
+        status: "completed", videoUri: video.videoUri || null, mimeType: video.mimeType,
+        completedAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp()
+      }, { merge: true });
       await logCapability("video-generation", provider, "success", "VEO_VIDEO_COMPLETED", "Veo video generation completed.", 0, req.user.uid);
       res.set("Cache-Control", "no-store");
       return res.json(result);
-    }
-    return sendError(res, 404, "এই Operation-এর জন্য সক্রিয় Veo Provider পাওয়া যায়নি।");
   } catch (error) {
     const safe = safeProviderTestError(error);
     return res.status(Number(error?.status) || 502).json({ ok: false, code: safe.code, error: "ভিডিওর অবস্থা বা ফলাফল আনা যায়নি। Provider credentials ও Operation যাচাই করো।" });
@@ -2218,31 +2221,34 @@ app.post("/api/video/status", requireUser, requireEnabledAPICategory("video-gene
 app.post("/api/video/download", requireUser, requireEnabledAPICategory("video-generation"), async (req, res) => {
   if (!firebaseReady) return sendError(res, 503, "Video Generation database প্রস্তুত নয়।");
   try {
+    const operationName = safeText(req.body?.operationName, 1200);
     const gcsUri = safeText(req.body?.videoUri, 2000);
-    const configured = safeText(process.env.VERTEX_VIDEO_STORAGE_URI, 1000);
-    if (!configured.startsWith("gs://") || !configured.endsWith("/")) {
-      return sendError(res, 503, "ভিডিও Cloud Storage Download চালু করতে Render-এ VERTEX_VIDEO_STORAGE_URI সেট করতে হবে।");
+    const configured = normalizeGcsPrefix(process.env.VERTEX_VIDEO_STORAGE_URI);
+    if (!configured) return sendError(res, 503, "ভিডিও Cloud Storage Download চালু করতে Render-এ সঠিক VERTEX_VIDEO_STORAGE_URI সেট করতে হবে।");
+    if (!operationName || !gcsUri) return sendError(res, 400, "Operation Name ও Video URI দিতে হবে।");
+    const operationRef = db.collection("videoOperations").doc(videoOperationDocId(operationName));
+    const operationSnap = await operationRef.get();
+    const operationData = operationSnap.exists ? operationSnap.data() : null;
+    if (!operationData || operationData.uid !== req.user.uid || operationData.status !== "completed" || operationData.videoUri !== gcsUri) {
+      return sendError(res, 404, "এই ভিডিওটি তোমার সম্পন্ন Operation-এর সঙ্গে মেলেনি।");
     }
-    if (!gcsUri.startsWith(configured)) return sendError(res, 403, "এই ভিডিওটি কনফিগার করা Storage Folder-এর মধ্যে নেই।");
-    const match = /^gs:\/\/([a-z0-9][a-z0-9._-]{1,220})\/(.+)$/.exec(gcsUri);
-    if (!match || match[2].split("/").some(part => !part || part === "." || part === "..")) {
-      return sendError(res, 400, "Cloud Storage video URI সঠিক নয়।");
-    }
+    if (!isGcsUriWithinPrefix(gcsUri, configured)) return sendError(res, 403, "এই ভিডিওটি কনফিগার করা Storage Folder-এর মধ্যে নেই।");
+    const match = /^gs:\/\/([a-z0-9][a-z0-9._-]{1,220})\/(.+)$/i.exec(gcsUri);
+    if (!match) return sendError(res, 400, "Cloud Storage video URI সঠিক নয়।");
     const tokenProvider = (await getEnabledVertexProviders("video-generation")).find(provider =>
-      ["veo-3.1-generate-001", "veo-3.1-fast-generate-001"].includes(provider.model));
-    if (!tokenProvider) return sendError(res, 503, "Veo Provider চালু নেই।");
+      provider.id === operationData.providerId && provider.model === operationData.model);
+    if (!tokenProvider) return sendError(res, 503, "এই ভিডিওর Provider বর্তমানে চালু নেই।");
     const token = await getVertexAccessToken(tokenProvider);
     const objectUrl = new URL("https://storage.googleapis.com/storage/v1/b/" +
       encodeURIComponent(match[1]) + "/o/" + encodeURIComponent(match[2]) + "?alt=media");
     const response = await fetch(objectUrl, {
-      headers: { Authorization: "Bearer " + token },
-      signal: AbortSignal.timeout(90000)
+      headers: { Authorization: "Bearer " + token }, redirect: "error", signal: AbortSignal.timeout(90000)
     });
     if (!response.ok) return sendError(res, response.status === 404 ? 404 : 502, "Cloud Storage থেকে ভিডিও আনা যায়নি। Bucket permission ও output URI পরীক্ষা করো।");
     const length = Number(response.headers.get("content-length") || 0);
     if (length > 64 * 1024 * 1024) return sendError(res, 413, "ভিডিওটি 64 MB-এর বেশি; এই Download Route-এর সীমা অতিক্রম করেছে।");
-    const bytes = Buffer.from(await response.arrayBuffer());
-    if (!bytes.length || bytes.length > 64 * 1024 * 1024) return sendError(res, 413, "ভিডিওটি খালি অথবা 64 MB-এর বেশি।");
+    const bytes = await readResponseBytesLimited(response, 64 * 1024 * 1024);
+    if (!bytes.length) return sendError(res, 502, "Cloud Storage থেকে খালি ভিডিও এসেছে।");
     res.set({
       "Content-Type": "video/mp4",
       "Content-Length": String(bytes.length),

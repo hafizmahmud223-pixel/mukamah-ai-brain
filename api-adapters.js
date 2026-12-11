@@ -29,7 +29,7 @@ const READY = {
 const NOTES = {
   "image-understanding":"Image analysis execution is available; selected model must support image input.",
   "image-generation":"OpenAI-compatible image generation and Gemini native image-output models are supported.",
-  "video-generation":"Veo 3.1 long-running video generation; configure Vertex AI service-account access.",
+  "video-generation":"Veo 3.1 long-running generation with per-user operation ownership, bounded output parsing and restricted Cloud Storage downloads; configure Vertex AI service-account access.",
   "music-generation":"Vertex AI Lyria music generation; configure service-account access.",
   "video-understanding":"Gemini native video understanding; selected model and MIME type must be supported.",
   "web-search":"Gemini grounded search using Google Search tool.",
