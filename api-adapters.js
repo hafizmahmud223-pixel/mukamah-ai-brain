@@ -81,7 +81,7 @@ function setCapabilityStatus(categoryId, id, adapter) {
   const notes = {
     "image-understanding": "Image analysis endpoint available through OpenAI-compatible, Gemini native and Anthropic Messages protocols; selected model must support image input.",
     "image-generation": "Image generation endpoint available through OpenAI-compatible models that support image output.",
-    "video-generation": "Gemini Omni Interactions API available with inline video delivery; use /v1beta1/projects/{project}/locations/global/interactions and a supported Gemini Omni model. Veo long-running generation is separate and not included.",
+    "video-generation": "Veo 3.1 long-running generation uses :predictLongRunning and :fetchPredictOperation. Configure a regional Vertex /v1/projects/{project}/locations/{location}/publishers/google/models base URL and model veo-3.1-generate-001 or veo-3.1-fast-generate-001.",
     "music-generation": "Vertex AI Lyria 2 predict endpoint available; configure a regional Vertex /v1/projects/{project}/locations/{location}/publishers/google/models base URL and model lyria-002.",
     "video-understanding": "Gemini native video understanding endpoint available; selected model and file MIME type must be supported.",
     "web-search": "Gemini native grounded search endpoint available; model must support Google Search tool.",
