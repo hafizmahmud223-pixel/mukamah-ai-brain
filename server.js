@@ -1779,6 +1779,167 @@ app.post("/api/capabilities/:categoryId/execute", requireUser, async (req, res) 
   }
 });
 
+// GEMINI OMNI VIDEO GENERATION and LYRIA MUSIC GENERATION via Interactions API.
+async function callGeminiInteraction(provider, payload, timeoutMs = 180000) {
+  const apiKey = decryptProviderApiKey(provider.encryptedApiKey);
+  const base = safeText(provider.baseURL, 500).replace(/\/$/, "");
+  if (!/^https:\/\/generativelanguage\.googleapis\.com(?:\/v1beta)?$/i.test(base)) {
+    throw new Error("Gemini Interactions requires the official Generative Language API base URL");
+  }
+  const endpoint = base.endsWith("/v1beta") ? base + "/interactions" : base + "/v1beta/interactions";
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+      signal: controller.signal,
+      body: JSON.stringify(payload)
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const error = new Error("Gemini Interactions request failed");
+      error.status = response.status;
+      throw error;
+    }
+    return result;
+  } finally { clearTimeout(timeout); }
+}
+async function downloadGeminiVideo(provider, interaction) {
+  const apiKey = decryptProviderApiKey(provider.encryptedApiKey);
+  const output = interaction?.output_video || interaction?.steps?.flatMap(step => step?.content || []).find(item => item?.type === "video");
+  if (typeof output?.data === "string") {
+    const bytes = Buffer.from(output.data, "base64");
+    if (bytes.length && bytes.length <= 20 * 1024 * 1024) return bytes;
+    throw new Error("Generated video exceeds the 20 MB response limit");
+  }
+  const uri = typeof output?.uri === "string" ? output.uri : "";
+  if (!uri) throw new Error("Gemini returned no video output");
+  const parsed = new URL(uri);
+  if (parsed.hostname !== "generativelanguage.googleapis.com" || parsed.protocol !== "https:") {
+    throw new Error("Unexpected Gemini video URI");
+  }
+  const fileId = parsed.pathname.match(/\/files\/([A-Za-z0-9_-]+)/)?.[1];
+  if (!fileId) throw new Error("Invalid Gemini video file reference");
+  const base = safeText(provider.baseURL, 500).replace(/\/$/, "");
+  const apiRoot = base.endsWith("/v1beta") ? base : base + "/v1beta";
+  for (let attempt = 0; attempt < 24; attempt++) {
+    const infoResponse = await fetch(apiRoot + "/files/" + encodeURIComponent(fileId), {
+      headers: { "x-goog-api-key": apiKey }, signal: AbortSignal.timeout(15000)
+    });
+    const info = await infoResponse.json().catch(() => ({}));
+    if (!infoResponse.ok) { const error = new Error("Gemini video file status request failed"); error.status = infoResponse.status; throw error; }
+    if (info.state === "FAILED") throw new Error("Gemini video generation failed");
+    if (info.state === "ACTIVE") {
+      const download = await fetch(apiRoot + "/files/" + encodeURIComponent(fileId) + ":download?alt=media", {
+        headers: { "x-goog-api-key": apiKey }, signal: AbortSignal.timeout(60000)
+      });
+      if (!download.ok) { const error = new Error("Gemini video download failed"); error.status = download.status; throw error; }
+      const bytes = Buffer.from(await download.arrayBuffer());
+      if (!bytes.length || bytes.length > 20 * 1024 * 1024) throw new Error("Generated video is empty or exceeds 20 MB");
+      return bytes;
+    }
+    await new Promise(resolve => setTimeout(resolve, 5000));
+  }
+  throw new Error("Gemini video file is still processing; try again later");
+}
+
+app.post("/api/video/generate", requireUser, async (req, res) => {
+  const startedAt = Date.now();
+  if (!firebaseReady) return sendError(res, 503, "Video Generation database প্রস্তুত নয়।");
+  try {
+    const prompt = safeText(req.body?.prompt, 3000);
+    if (!prompt) return sendError(res, 400, "ভিডিও তৈরির জন্য Prompt দিতে হবে।");
+    const aspectRatio = ["9:16", "16:9"].includes(req.body?.aspectRatio) ? req.body.aspectRatio : "16:9";
+    const image = req.body?.imageData ? validBase64Payload(req.body.imageData, 1024 * 1024) : null;
+    if (req.body?.imageData && (!image || !["image/jpeg", "image/png", "image/webp"].includes(image.mimeType))) {
+      return sendError(res, 400, "Reference image অবশ্যই JPEG, PNG অথবা WEBP হতে হবে (সর্বোচ্চ ১ MB)।");
+    }
+    const quota = await reserveMessage(req.user.uid, req.isAnonymous);
+    if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
+    const providers = await getEnabledGeminiProviders("video-generation");
+    if (!providers.length) return sendError(res, 503, "Video Generation-এর Gemini Native Provider চালু নেই।");
+    const input = image
+      ? [{ type: "image", mime_type: image.mimeType, data: image.buffer.toString("base64") }, { type: "text", text: prompt }]
+      : prompt;
+    let lastError;
+    for (const provider of providers) {
+      const t = Date.now();
+      try {
+        const interaction = await callGeminiInteraction(provider, {
+          model: provider.model, input,
+          response_format: { type: "video", delivery: "uri", aspect_ratio: aspectRatio }
+        });
+        const bytes = await downloadGeminiVideo(provider, interaction);
+        await logCapability("video-generation", provider, "success", "GEMINI_VIDEO_GENERATED", "Video generated.", Date.now() - t, req.user.uid);
+        res.set("Cache-Control", "no-store");
+        return res.json({
+          ok: true, videoData: "data:video/mp4;base64," + bytes.toString("base64"),
+          mimeType: "video/mp4", provider: safeText(provider.name, 80), quota, durationMs: Date.now() - startedAt
+        });
+      } catch (error) {
+        lastError = error;
+        const safe = safeProviderTestError(error);
+        await logCapability("video-generation", provider, "error", safe.code, safe.message, Date.now() - t, req.user.uid, Number(error?.status || 0) || null);
+      }
+    }
+    const safe = safeProviderTestError(lastError || new Error("No Gemini video provider"));
+    return res.status(502).json({ ok: false, code: safe.code, error: "ভিডিও তৈরি করা যায়নি। Gemini Omni model access, billing ও provider permissions যাচাই করো।" });
+  } catch (error) {
+    console.error("Video generation failed:", error.message);
+    return sendError(res, 500, "ভিডিও তৈরি করা যায়নি।");
+  }
+});
+
+app.post("/api/music/generate", requireUser, async (req, res) => {
+  const startedAt = Date.now();
+  if (!firebaseReady) return sendError(res, 503, "Music Generation database প্রস্তুত নয়।");
+  try {
+    const prompt = safeText(req.body?.prompt, 3000);
+    if (!prompt) return sendError(res, 400, "Music তৈরির জন্য Prompt দিতে হবে।");
+    const quota = await reserveMessage(req.user.uid, req.isAnonymous);
+    if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
+    const providers = await getEnabledGeminiProviders("music-generation");
+    if (!providers.length) return sendError(res, 503, "Music Generation-এর Gemini Native Provider চালু নেই।");
+    let lastError;
+    for (const provider of providers) {
+      const t = Date.now();
+      try {
+        const interaction = await callGeminiInteraction(provider, { model: provider.model, input: prompt }, 120000);
+        let audioData = interaction?.output_audio?.data;
+        let lyrics = interaction?.output_text || "";
+        if (!audioData) {
+          for (const step of interaction?.steps || []) {
+            if (step?.type !== "model_output") continue;
+            for (const item of step.content || []) {
+              if (item?.type === "audio" && typeof item.data === "string") audioData = item.data;
+              if (item?.type === "text" && typeof item.text === "string") lyrics += (lyrics ? "\n" : "") + item.text;
+            }
+          }
+        }
+        if (typeof audioData !== "string") throw new Error("Gemini returned no music audio");
+        const bytes = Buffer.from(audioData, "base64");
+        if (!bytes.length || bytes.length > 12 * 1024 * 1024) throw new Error("Generated audio is empty or exceeds 12 MB");
+        await logCapability("music-generation", provider, "success", "GEMINI_MUSIC_GENERATED", "Music generated.", Date.now() - t, req.user.uid);
+        res.set("Cache-Control", "no-store");
+        return res.json({
+          ok: true, audioData: "data:audio/mpeg;base64," + bytes.toString("base64"),
+          lyrics: safeText(lyrics, 12000), provider: safeText(provider.name, 80), quota, durationMs: Date.now() - startedAt
+        });
+      } catch (error) {
+        lastError = error;
+        const safe = safeProviderTestError(error);
+        await logCapability("music-generation", provider, "error", safe.code, safe.message, Date.now() - t, req.user.uid, Number(error?.status || 0) || null);
+      }
+    }
+    const safe = safeProviderTestError(lastError || new Error("No Gemini music provider"));
+    return res.status(502).json({ ok: false, code: safe.code, error: "Music তৈরি করা যায়নি। Lyria model access ও billing যাচাই করো।" });
+  } catch (error) {
+    console.error("Music generation failed:", error.message);
+    return sendError(res, 500, "Music তৈরি করা যায়নি।");
+  }
+});
+
 // ANTHROPIC MESSAGES: image understanding, PDF document analysis and translation.
 app.post("/api/anthropic/:categoryId/execute", requireUser, async (req, res) => {
   const startedAt = Date.now();
