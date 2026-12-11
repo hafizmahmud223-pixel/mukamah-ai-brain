@@ -289,6 +289,11 @@ function normalizeProviderBaseURL(value) {
   }
   return parsed.toString().replace(/\/$/, "");
 }
+function appendProviderPath(baseURL, path) {
+  const endpoint = new URL(baseURL);
+  endpoint.pathname = endpoint.pathname.replace(/\/+$/, "") + "/" + path.replace(/^\/+/, "");
+  return endpoint;
+}
 function environmentAIProviders() {
   const providers = [];
   if (process.env.GEMINI_API_KEY) providers.push({
@@ -1310,7 +1315,7 @@ async function probeUniversalAPIProvider(provider, apiKey) {
     if (provider.protocol === "piston-sandbox") {
       const headers = { Accept: "application/json" };
       if (apiKey) headers.Authorization = apiKey;
-      const response = await fetch(new URL("/runtimes", provider.baseURL), {
+      const response = await fetch(appendProviderPath(provider.baseURL, "runtimes"), {
         headers, redirect: "error", signal: AbortSignal.timeout(12000)
       });
       if (!response.ok) { const error = new Error("Sandbox runtimes probe failed"); error.status = response.status; throw error; }
@@ -1880,7 +1885,7 @@ app.get("/api/code/runtimes", requireUser, async (req, res) => {
       try {
         const headers = { Accept: "application/json" };
         if (provider.encryptedApiKey) headers.Authorization = decryptProviderApiKey(provider.encryptedApiKey);
-        const response = await fetch(new URL("/runtimes", provider.baseURL), {
+        const response = await fetch(appendProviderPath(provider.baseURL, "runtimes"), {
           headers, redirect: "error", signal: AbortSignal.timeout(12000)
         });
         const runtimes = await response.json().catch(() => []);
@@ -1928,7 +1933,7 @@ app.post("/api/code/execute", requireUser, async (req, res) => {
         }
         const headers = { "Content-Type": "application/json", Accept: "application/json" };
         if (provider.encryptedApiKey) headers.Authorization = decryptProviderApiKey(provider.encryptedApiKey);
-        const response = await fetch(new URL("/execute", base), {
+        const response = await fetch(appendProviderPath(base.toString(), "execute"), {
           method: "POST", headers, redirect: "error", signal: AbortSignal.timeout(18000),
           body: JSON.stringify({
             language, version, files: [{ name: "main", content: code }],
