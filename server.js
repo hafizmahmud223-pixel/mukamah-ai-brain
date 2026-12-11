@@ -1125,7 +1125,7 @@ function publicUniversalAPIProvider(provider, index, categoryId = "") {
     enabled: provider.enabled === true,
     priority: Number.isInteger(provider.priority) ? provider.priority : index,
     hasApiKey: Boolean(provider.encryptedApiKey),
-    connectionTestSupported: ["openai-compatible", "gemini-native", "anthropic-messages", "vertex-ai-service-account"].includes(provider.protocol),
+    connectionTestSupported: ["openai-compatible", "gemini-native", "anthropic-messages", "vertex-ai-service-account", "piston-sandbox"].includes(provider.protocol),
     executionStatus: (
       ["image-understanding", "image-generation", "speech-to-text", "text-to-speech", "translation", "embeddings-vector", "moderation", "ocr", "realtime-voice"].includes(categoryId)
       && provider.protocol === "openai-compatible"
@@ -1307,6 +1307,17 @@ async function probeUniversalAPIProvider(provider, apiKey) {
   try {
     let endpoint;
     const headers = { Accept: "application/json" };
+    if (provider.protocol === "piston-sandbox") {
+      const headers = { Accept: "application/json" };
+      if (apiKey) headers.Authorization = apiKey;
+      const response = await fetch(new URL("/runtimes", provider.baseURL), {
+        headers, redirect: "error", signal: AbortSignal.timeout(12000)
+      });
+      if (!response.ok) { const error = new Error("Sandbox runtimes probe failed"); error.status = response.status; throw error; }
+      const runtimes = await response.json();
+      if (!Array.isArray(runtimes) || !runtimes.length) throw new Error("Sandbox returned no runtimes");
+      return { message: "Sandbox connection সফল; " + runtimes.length + " runtime পাওয়া গেছে।" };
+    }
     if (provider.protocol === "vertex-ai-service-account") {
       await getVertexAccessToken({ ...provider, encryptedApiKey: encryptProviderApiKey(apiKey) });
       return { message: "Vertex AI service-account OAuth authentication সফল হয়েছে।" };
@@ -1503,6 +1514,17 @@ async function runAnthropicMessage(provider, content, maxTokens = 3000) {
     if (!response.ok) { const error = new Error("Anthropic Messages request failed"); error.status = response.status; throw error; }
     return safeText(payload?.content?.filter(item => item.type === "text").map(item => item.text).join("\n"), 24000);
   } finally { clearTimeout(timeout); }
+}
+
+async function getEnabledCodeProviders() {
+  const snap = await db.collection("adminSettings").doc("apiProviders_code-execution").get();
+  const config = snap.exists ? snap.data() : {};
+  const providers = Array.isArray(config?.providers) ? config.providers : [];
+  const enabled = providers.filter(p => p?.enabled === true && p?.protocol === "piston-sandbox" && p?.baseURL);
+  const primaryId = safeText(config?.primaryProviderId, 64);
+  enabled.sort((a, b) => a.id === primaryId ? -1 : b.id === primaryId ? 1
+    : (Number(a.priority) || 0) - (Number(b.priority) || 0));
+  return enabled;
 }
 
 async function getEnabledGeminiProviders(categoryId) {
@@ -1847,6 +1869,105 @@ app.post("/api/capabilities/:categoryId/execute", requireUser, async (req, res) 
 });
 
 // GEMINI OMNI VIDEO GENERATION and LYRIA MUSIC GENERATION via Interactions API.
+
+// SANDBOXED CODE EXECUTION via an owner-configured Piston-compatible runner.
+app.get("/api/code/runtimes", requireUser, async (req, res) => {
+  if (!firebaseReady) return sendError(res, 503, "Code Execution database প্রস্তুত নয়।");
+  try {
+    const providers = await getEnabledCodeProviders();
+    if (!providers.length) return sendError(res, 503, "Code Execution-এর Sandbox Provider চালু নেই।");
+    for (const provider of providers) {
+      try {
+        const headers = { Accept: "application/json" };
+        if (provider.encryptedApiKey) headers.Authorization = decryptProviderApiKey(provider.encryptedApiKey);
+        const response = await fetch(new URL("/runtimes", provider.baseURL), {
+          headers, redirect: "error", signal: AbortSignal.timeout(12000)
+        });
+        const runtimes = await response.json().catch(() => []);
+        if (!response.ok || !Array.isArray(runtimes)) continue;
+        res.set("Cache-Control", "no-store");
+        return res.json({ ok: true, runtimes: runtimes.slice(0, 300).map(item => ({
+          language: safeText(item.language, 40), version: safeText(item.version, 40),
+          aliases: Array.isArray(item.aliases) ? item.aliases.slice(0, 10).map(v => safeText(v, 40)) : []
+        })), provider: safeText(provider.name, 80) });
+      } catch (error) {
+        console.error("Code runtime list failed:", safeText(error.message, 120));
+      }
+    }
+    return sendError(res, 502, "Sandbox থেকে Runtime তালিকা পাওয়া যায়নি। Provider URL ও API Key যাচাই করো।");
+  } catch (error) {
+    console.error("Code runtime list error:", error.message);
+    return sendError(res, 500, "Runtime তালিকা লোড করা যায়নি।");
+  }
+});
+
+app.post("/api/code/execute", requireUser, async (req, res) => {
+  const startedAt = Date.now();
+  if (!firebaseReady) return sendError(res, 503, "Code Execution database প্রস্তুত নয়।");
+  try {
+    const language = safeText(req.body?.language, 40);
+    const version = safeText(req.body?.version, 40);
+    const code = typeof req.body?.code === "string" ? req.body.code : "";
+    const stdin = typeof req.body?.stdin === "string" ? req.body.stdin.slice(0, 5000) : "";
+    const args = Array.isArray(req.body?.args) ? req.body.args.slice(0, 20).map(v => safeText(v, 100)) : [];
+    if (!/^[a-zA-Z0-9_+-]{1,40}$/.test(language) || !/^[a-zA-Z0-9.*+_-]{1,40}$/.test(version)) {
+      return sendError(res, 400, "সঠিক Programming Language ও Runtime Version দিতে হবে।");
+    }
+    if (!code.trim() || code.length > 30000) return sendError(res, 400, "Code ১ থেকে ৩০,০০০ অক্ষরের মধ্যে হতে হবে।");
+    const quota = await reserveMessage(req.user.uid, req.isAnonymous);
+    if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
+    const providers = await getEnabledCodeProviders();
+    if (!providers.length) return sendError(res, 503, "Code Execution-এর Sandbox Provider চালু নেই।");
+    let lastError;
+    for (const provider of providers) {
+      const t = Date.now();
+      try {
+        const base = new URL(provider.baseURL);
+        if (base.protocol !== "https:" || base.username || base.password || base.search || base.hash) {
+          throw new Error("Sandbox provider URL must be HTTPS without credentials or query parameters");
+        }
+        const headers = { "Content-Type": "application/json", Accept: "application/json" };
+        if (provider.encryptedApiKey) headers.Authorization = decryptProviderApiKey(provider.encryptedApiKey);
+        const response = await fetch(new URL("/execute", base), {
+          method: "POST", headers, redirect: "error", signal: AbortSignal.timeout(18000),
+          body: JSON.stringify({
+            language, version, files: [{ name: "main", content: code }],
+            stdin, args, compile_timeout: 10000, run_timeout: 3000
+          })
+        });
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok) { const error = new Error("Sandbox execution request failed"); error.status = response.status; throw error; }
+        const run = result?.run;
+        if (!run || typeof run !== "object") throw new Error("Sandbox returned an invalid execution result");
+        const output = {
+          language: safeText(result.language, 40) || language,
+          version: safeText(result.version, 40) || version,
+          stdout: safeText(run.stdout, 12000), stderr: safeText(run.stderr, 12000),
+          output: safeText(run.output, 12000),
+          exitCode: Number.isInteger(run.code) ? run.code : null,
+          signal: safeText(run.signal, 40) || null,
+          compile: result.compile ? {
+            stdout: safeText(result.compile.stdout, 6000),
+            stderr: safeText(result.compile.stderr, 6000),
+            exitCode: Number.isInteger(result.compile.code) ? result.compile.code : null
+          } : null
+        };
+        await logCapability("code-execution", provider, "success", "CODE_EXECUTED", "Sandbox execution completed.", Date.now() - t, req.user.uid);
+        res.set("Cache-Control", "no-store");
+        return res.json({ ok: true, result: output, provider: safeText(provider.name, 80), quota, durationMs: Date.now() - startedAt });
+      } catch (error) {
+        lastError = error;
+        const safe = safeProviderTestError(error);
+        await logCapability("code-execution", provider, "error", safe.code, safe.message, Date.now() - t, req.user.uid, Number(error?.status || 0) || null);
+      }
+    }
+    const safe = safeProviderTestError(lastError || new Error("No code sandbox provider"));
+    return res.status(502).json({ ok: false, code: safe.code, error: "Code Sandbox-এ execution সম্পন্ন হয়নি। Provider URL, API Key ও Runtime যাচাই করো।" });
+  } catch (error) {
+    console.error("Code execution failed:", error.message);
+    return sendError(res, 500, "Code execution সম্পন্ন করা যায়নি।");
+  }
+});
 
 // REAL-TIME VOICE: mint a short-lived client secret; the long-lived API key stays server-side.
 app.post("/api/voice/session", requireUser, async (req, res) => {
