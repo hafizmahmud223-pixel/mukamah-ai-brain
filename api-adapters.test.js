@@ -267,7 +267,7 @@ test("OCR adapter normalizes OpenAI and Gemini text and rejects empty responses"
 
 
 test("Translation adapter normalizes input and safely bounds target language",()=>{
- assert.equal(normalizeTranslationInput("  Hello\\r\\nworld  "),"Hello\\nworld");
+ assert.equal(normalizeTranslationInput("  Hello"+String.fromCharCode(13,10)+"world  "),"Hello\\nworld");
  assert.equal(normalizeTranslationInput("a"+String.fromCharCode(0)+"b"),"ab");
  assert.equal(normalizeTranslationInput("x".repeat(15000)).length,12000);
  assert.equal(normalizeTranslationInput(null),"");

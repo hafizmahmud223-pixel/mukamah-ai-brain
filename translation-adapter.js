@@ -24,7 +24,7 @@ export function buildTranslationPrompt(targetLanguage = "Bengali") {
 }
 export function extractTranslationText(payload) {
   let value = payload;
-  if (payload && typeof payload === "object") {
+  if (!Array.isArray(payload) && payload && typeof payload === "object") {
     value = payload.choices?.[0]?.message?.content ?? payload.output_text ?? payload.text ?? payload.content;
   }
   if (Array.isArray(value)) {
