@@ -55,7 +55,7 @@ const CATEGORY_ADAPTERS = Object.freeze({
   "web-browsing": ["gemini-native", "custom-rest"],
   "speech-to-text": ["openai-compatible", "custom-rest"],
   "text-to-speech": ["openai-compatible", "custom-rest"],
-  "realtime-voice": ["custom-rest"],
+  "realtime-voice": ["openai-compatible", "custom-rest"],
   "pdf-document": ["openai-compatible", "gemini-native", "anthropic-messages", "custom-rest"],
   "ocr": ["openai-compatible", "gemini-native", "custom-rest"],
   "translation": ["openai-compatible", "gemini-native", "anthropic-messages", "custom-rest"],
