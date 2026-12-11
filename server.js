@@ -1173,6 +1173,24 @@ async function getAPICategoryById(categoryId) {
   return categories.find(category => category.id === categoryId) || null;
 }
 
+function requireEnabledAPICategory(categoryIdOrResolver) {
+  return async (req, res, next) => {
+    try {
+      if (!firebaseReady) return sendError(res, 503, "API Category database প্রস্তুত নয়।");
+      const categoryId = typeof categoryIdOrResolver === "function"
+        ? categoryIdOrResolver(req)
+        : categoryIdOrResolver;
+      const category = await getAPICategoryById(categoryId);
+      if (!category) return sendError(res, 404, "API Category পাওয়া যায়নি।");
+      if (category.enabled === false) return sendError(res, 403, "এই AI Capability বর্তমানে বন্ধ রাখা হয়েছে।");
+      return next();
+    } catch (error) {
+      console.error("API category access check failed:", error.message);
+      return sendError(res, 503, "API Category যাচাই করা যায়নি।");
+    }
+  };
+}
+
 app.get("/api/admin/api-providers", requireUser, requireOwner, async (req, res) => {
   try {
     if (!firebaseReady) return sendError(res, 503, "API Provider database প্রস্তুত নয়।");
@@ -1658,7 +1676,7 @@ async function logCapability(categoryId, provider, result, code, message, durati
 }
 
 // IMAGE GENERATION: OpenAI-compatible image generation providers.
-app.post("/api/images/generate", requireUser, async (req, res) => {
+app.post("/api/images/generate", requireUser, requireEnabledAPICategory("image-generation"), async (req, res) => {
   const startedAt = Date.now();
   if (!firebaseReady) return sendError(res, 503, "Image Generation database প্রস্তুত নয়।");
   try {
@@ -1769,7 +1787,7 @@ app.post("/api/images/generate", requireUser, async (req, res) => {
 });
 
 // SPEECH-TO-TEXT: OpenAI-compatible transcription providers.
-app.post("/api/audio/transcribe", requireUser, async (req, res) => {
+app.post("/api/audio/transcribe", requireUser, requireEnabledAPICategory("speech-to-text"), async (req, res) => {
   const startedAt = Date.now();
   if (!firebaseReady) return sendError(res, 503, "Speech-to-Text database প্রস্তুত নয়।");
   try {
@@ -1810,7 +1828,7 @@ app.post("/api/audio/transcribe", requireUser, async (req, res) => {
 });
 
 // TEXT-TO-SPEECH: returns generated audio as a data URL.
-app.post("/api/audio/speak", requireUser, async (req, res) => {
+app.post("/api/audio/speak", requireUser, requireEnabledAPICategory("text-to-speech"), async (req, res) => {
   const startedAt = Date.now();
   if (!firebaseReady) return sendError(res, 503, "Text-to-Speech database প্রস্তুত নয়।");
   try {
@@ -1850,7 +1868,7 @@ app.post("/api/audio/speak", requireUser, async (req, res) => {
 });
 
 // TEXT CAPABILITIES: translation, embeddings and moderation.
-app.post("/api/capabilities/:categoryId/execute", requireUser, async (req, res) => {
+app.post("/api/capabilities/:categoryId/execute", requireUser, requireEnabledAPICategory(req => req.params.categoryId), async (req, res) => {
   const startedAt = Date.now();
   const categoryId = safeText(req.params.categoryId, 64);
   const supported = new Set(["translation", "embeddings-vector", "moderation"]);
@@ -1912,7 +1930,7 @@ app.post("/api/capabilities/:categoryId/execute", requireUser, async (req, res) 
 // GEMINI OMNI VIDEO GENERATION and LYRIA MUSIC GENERATION via Interactions API.
 
 // SANDBOXED CODE EXECUTION via an owner-configured Piston-compatible runner.
-app.get("/api/code/runtimes", requireUser, async (req, res) => {
+app.get("/api/code/runtimes", requireUser, requireEnabledAPICategory("code-execution"), async (req, res) => {
   if (!firebaseReady) return sendError(res, 503, "Code Execution database প্রস্তুত নয়।");
   try {
     const providers = await getEnabledCodeProviders();
@@ -1942,7 +1960,7 @@ app.get("/api/code/runtimes", requireUser, async (req, res) => {
   }
 });
 
-app.post("/api/code/execute", requireUser, async (req, res) => {
+app.post("/api/code/execute", requireUser, requireEnabledAPICategory("code-execution"), async (req, res) => {
   const startedAt = Date.now();
   if (!firebaseReady) return sendError(res, 503, "Code Execution database প্রস্তুত নয়।");
   try {
@@ -2011,7 +2029,7 @@ app.post("/api/code/execute", requireUser, async (req, res) => {
 });
 
 // REAL-TIME VOICE: mint a short-lived client secret; the long-lived API key stays server-side.
-app.post("/api/voice/session", requireUser, async (req, res) => {
+app.post("/api/voice/session", requireUser, requireEnabledAPICategory("realtime-voice"), async (req, res) => {
   const startedAt = Date.now();
   if (!firebaseReady) return sendError(res, 503, "Real-time Voice database প্রস্তুত নয়।");
   try {
@@ -2075,7 +2093,7 @@ app.post("/api/voice/session", requireUser, async (req, res) => {
 });
 
 // GEMINI OMNI INTERACTIONS API (inline video) and VERTEX LYRIA 2 MUSIC GENERATION.
-app.post("/api/video/generate", requireUser, async (req, res) => {
+app.post("/api/video/generate", requireUser, requireEnabledAPICategory("video-generation"), async (req, res) => {
   const startedAt = Date.now();
   if (!firebaseReady) return sendError(res, 503, "Video Generation database প্রস্তুত নয়।");
   try {
@@ -2132,7 +2150,7 @@ app.post("/api/video/generate", requireUser, async (req, res) => {
   }
 });
 
-app.post("/api/video/status", requireUser, async (req, res) => {
+app.post("/api/video/status", requireUser, requireEnabledAPICategory("video-generation"), async (req, res) => {
   if (!firebaseReady) return sendError(res, 503, "Video Generation database প্রস্তুত নয়।");
   try {
     const operationName = safeText(req.body?.operationName, 1200);
@@ -2183,7 +2201,7 @@ app.post("/api/video/status", requireUser, async (req, res) => {
   }
 });
 
-app.post("/api/video/download", requireUser, async (req, res) => {
+app.post("/api/video/download", requireUser, requireEnabledAPICategory("video-generation"), async (req, res) => {
   if (!firebaseReady) return sendError(res, 503, "Video Generation database প্রস্তুত নয়।");
   try {
     const gcsUri = safeText(req.body?.videoUri, 2000);
@@ -2224,7 +2242,7 @@ app.post("/api/video/download", requireUser, async (req, res) => {
   }
 });
 
-app.post("/api/music/generate", requireUser, async (req, res) => {
+app.post("/api/music/generate", requireUser, requireEnabledAPICategory("music-generation"), async (req, res) => {
   const startedAt = Date.now();
   if (!firebaseReady) return sendError(res, 503, "Music Generation database প্রস্তুত নয়।");
   try {
@@ -2275,7 +2293,7 @@ app.post("/api/music/generate", requireUser, async (req, res) => {
 });
 
 // ANTHROPIC MESSAGES: image understanding, PDF document analysis and translation.
-app.post("/api/anthropic/:categoryId/execute", requireUser, async (req, res) => {
+app.post("/api/anthropic/:categoryId/execute", requireUser, requireEnabledAPICategory(req => req.params.categoryId), async (req, res) => {
   const startedAt = Date.now();
   const categoryId = safeText(req.params.categoryId, 64);
   if (!["image-understanding", "pdf-document", "translation"].includes(categoryId)) {
@@ -2335,7 +2353,7 @@ app.post("/api/anthropic/:categoryId/execute", requireUser, async (req, res) => 
 });
 
 // GEMINI NATIVE DOCUMENT, VIDEO AND AUDIO UNDERSTANDING + TRANSLATION.
-app.post("/api/gemini/:categoryId/execute", requireUser, async (req, res) => {
+app.post("/api/gemini/:categoryId/execute", requireUser, requireEnabledAPICategory(req => req.params.categoryId), async (req, res) => {
   const startedAt = Date.now();
   const categoryId = safeText(req.params.categoryId, 64);
   const mimeRules = {
@@ -2392,7 +2410,7 @@ app.post("/api/gemini/:categoryId/execute", requireUser, async (req, res) => {
 });
 
 // GROUNDED WEB SEARCH through Gemini Google Search tool.
-app.post("/api/search/grounded", requireUser, async (req, res) => {
+app.post("/api/search/grounded", requireUser, requireEnabledAPICategory("web-search"), async (req, res) => {
   const startedAt = Date.now();
   if (!firebaseReady) return sendError(res, 503, "Web Search database প্রস্তুত নয়।");
   try {
@@ -2425,7 +2443,7 @@ app.post("/api/search/grounded", requireUser, async (req, res) => {
 });
 
 // URL CONTEXT browsing: Gemini processes a user-provided public URL without server-side fetching.
-app.post("/api/browse/url", requireUser, async (req, res) => {
+app.post("/api/browse/url", requireUser, requireEnabledAPICategory("web-browsing"), async (req, res) => {
   const startedAt = Date.now();
   if (!firebaseReady) return sendError(res, 503, "Web Browsing database প্রস্তুত নয়।");
   try {
@@ -2465,7 +2483,7 @@ app.post("/api/browse/url", requireUser, async (req, res) => {
 });
 
 // OCR: extract readable text from supported image inputs.
-app.post("/api/ocr/extract", requireUser, async (req, res) => {
+app.post("/api/ocr/extract", requireUser, requireEnabledAPICategory("ocr"), async (req, res) => {
   const startedAt = Date.now();
   if (!firebaseReady) return sendError(res, 503, "OCR database প্রস্তুত নয়।");
   try {
@@ -2514,7 +2532,7 @@ app.post("/api/ocr/extract", requireUser, async (req, res) => {
 });
 
 // IMAGE UNDERSTANDING: OpenAI-compatible vision providers only.
-app.post("/api/vision/analyze", requireUser, async (req, res) => {
+app.post("/api/vision/analyze", requireUser, requireEnabledAPICategory("image-understanding"), async (req, res) => {
   const startedAt = Date.now();
   if (!firebaseReady) return sendError(res, 503, "Vision API database প্রস্তুত নয়।");
   try {
