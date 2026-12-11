@@ -32,7 +32,7 @@ app.use(cors({
     ? process.env.CORS_ORIGIN.split(",").map(v => v.trim())
     : true
 }));
-app.use(express.json({ limit: "2mb" }));
+app.use(express.json({ limit: "12mb" }));
 
 function initFirebase() {
   if (admin.apps.length) return;
@@ -2442,7 +2442,7 @@ app.post("/api/gemini/:categoryId/execute", requireUser, requireEnabledAPICatego
     const providers = await getEnabledGeminiProviders(categoryId);
     if (!providers.length) return sendError(res, 503, "এই Category-র Gemini Native Provider চালু নেই।");
     const target = normalizeTranslationTarget(req.body?.targetLanguage);
-    const prompt = safeText(req.body?.prompt, 2000) || ({
+    const prompt = categoryId === "audio-understanding" ? buildAudioUnderstandingPrompt(req.body?.prompt) : safeText(req.body?.prompt, 2000) || ({
       "pdf-document": "এই ডকুমেন্টটি বিশ্লেষণ করে মূল বিষয়, গুরুত্বপূর্ণ তথ্য ও সারাংশ দাও।",
       "video-understanding": "এই ভিডিওর বিষয়বস্তু, দৃশ্য ও গুরুত্বপূর্ণ ঘটনাগুলো সংক্ষেপে বর্ণনা করো।",
       "audio-understanding": buildAudioUnderstandingPrompt(req.body?.prompt),
