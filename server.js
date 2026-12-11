@@ -1385,14 +1385,7 @@ async function probeUniversalAPIProvider(provider, apiKey) {
       return { message: "Models endpoint সফলভাবে উত্তর দিয়েছে।" };
     }
     const base = new URL(provider.baseURL);
-    if (provider.protocol === "anthropic-messages") {
-    const content = [
-      { type: "text", text: prompt },
-      { type: "image", source: { type: "base64", media_type: mimeType, data: imageData.split(",")[1] } }
-    ];
-    return await runAnthropicMessage(provider, content, 1200);
-  }
-  if (provider.protocol === "gemini-native") {
+    if (provider.protocol === "gemini-native") {
       if (!base.pathname.replace(/\/$/, "").endsWith("/v1beta")) {
         base.pathname = base.pathname.replace(/\/$/, "") + "/v1beta";
       }
@@ -1415,6 +1408,7 @@ async function probeUniversalAPIProvider(provider, apiKey) {
     const response = await fetch(endpoint, {
       method: "GET",
       headers,
+      redirect: "error",
       signal: controller.signal
     });
     if (!response.ok) {
