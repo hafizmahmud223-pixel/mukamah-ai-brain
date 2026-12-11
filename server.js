@@ -11,6 +11,7 @@ import { parseVisionImageData, extractOpenAIVisionText, extractGeminiVisionText 
 import { videoOperationDocId, isValidVeoOperationName, normalizeGcsPrefix, isGcsUriWithinPrefix, extractVeoVideoResult, readJsonResponseLimited, readResponseBytesLimited } from "./video-generation-adapter.js";
 import { parseVideoUnderstandingData, extractGeminiVideoUnderstandingText, buildGeminiVideoModelMetadataURL } from "./video-understanding-adapter.js";
 import { parseAudioTranscriptionData, extractTranscriptionText, readSpeechOutputBytes } from "./audio-adapter.js";
+import { parseAudioUnderstandingData, buildAudioUnderstandingPrompt, extractAudioUnderstandingText } from "./audio-understanding-adapter.js";
 import { buildRealtimeClientSecretRequest, buildRealtimeClientSecretURL, extractRealtimeClientSecret } from "./realtime-voice-adapter.js";
 import { parsePdfDocumentData as parsePdfDocumentDataStrict, validatePdfText } from "./pdf-document-adapter.js";
 import { parseOCRImageData, extractOCROpenAIText, extractOCRGeminiText } from "./ocr-adapter.js";
@@ -2417,17 +2418,22 @@ app.post("/api/gemini/:categoryId/execute", requireUser, requireEnabledAPICatego
     const rawFile = req.body?.fileData;
     const file = categoryId === "video-understanding"
       ? parseVideoUnderstandingData(rawFile, 1024 * 1024)
-      : categoryId === "pdf-document" && rawFile?.startsWith?.("data:application/pdf;base64,")
-        ? parsePdfDocumentData(rawFile, 1024 * 1024)
-        : rawFile ? validBase64Payload(rawFile, 1024 * 1024) : null;
+      : categoryId === "audio-understanding"
+        ? parseAudioUnderstandingData(rawFile, 8 * 1024 * 1024)
+        : categoryId === "pdf-document" && rawFile?.startsWith?.("data:application/pdf;base64,")
+          ? parsePdfDocumentData(rawFile, 1024 * 1024)
+          : rawFile ? validBase64Payload(rawFile, 1024 * 1024) : null;
     if (categoryId === "translation" && !textInput) return sendError(res, 400, "অনুবাদের জন্য Text দিতে হবে।");
     if (categoryId === "video-understanding" && !file) {
       return sendError(res, 400, "সঠিক MP4, WebM অথবা QuickTime ভিডিও Data URL দিতে হবে (সর্বোচ্চ ১ MB)।");
     }
+    if (categoryId === "audio-understanding" && !file) {
+      return sendError(res, 400, "সঠিক MP3, WAV, M4A, WEBM, OGG অথবা FLAC Audio Data URL দিতে হবে (সর্বোচ্চ ৮ MB)।");
+    }
     if (categoryId === "pdf-document" && rawFile?.startsWith?.("data:application/pdf;base64,") && !file) {
       return sendError(res, 400, "PDF-এর ফাইল Signature সঠিক নয় অথবা ফাইলটি ১ MB সীমা অতিক্রম করেছে।");
     }
-    if (categoryId !== "translation" && categoryId !== "video-understanding"
+    if (categoryId !== "translation" && categoryId !== "video-understanding" && categoryId !== "audio-understanding"
       && (!file || !mimeRules[categoryId].includes(file.mimeType))) {
       return sendError(res, 400, "এই Category-র জন্য সমর্থিত File Data URL দিতে হবে (সর্বোচ্চ ১ MB)।");
     }
@@ -2439,7 +2445,7 @@ app.post("/api/gemini/:categoryId/execute", requireUser, requireEnabledAPICatego
     const prompt = safeText(req.body?.prompt, 2000) || ({
       "pdf-document": "এই ডকুমেন্টটি বিশ্লেষণ করে মূল বিষয়, গুরুত্বপূর্ণ তথ্য ও সারাংশ দাও।",
       "video-understanding": "এই ভিডিওর বিষয়বস্তু, দৃশ্য ও গুরুত্বপূর্ণ ঘটনাগুলো সংক্ষেপে বর্ণনা করো।",
-      "audio-understanding": "এই অডিও বিশ্লেষণ করে কথাবার্তা, শব্দ ও গুরুত্বপূর্ণ তথ্য বর্ণনা করো।",
+      "audio-understanding": buildAudioUnderstandingPrompt(req.body?.prompt),
       "ocr": "ছবির সব দৃশ্যমান লেখা হুবহু শনাক্ত করে সাজানোভাবে দাও। অনুমান করে কোনো লেখা যোগ করবে না.",
       translation: buildTranslationPrompt(target)
     })[categoryId];
@@ -2447,7 +2453,9 @@ app.post("/api/gemini/:categoryId/execute", requireUser, requireEnabledAPICatego
     if (file) {
       parts.push(categoryId === "video-understanding"
         ? { inlineData: { mimeType: file.mimeType, data: file.base64 } }
-        : { inlineData: { mimeType: file.mimeType, data: file.buffer.toString("base64") } });
+        : categoryId === "audio-understanding"
+          ? { inlineData: { mimeType: file.mimeType, data: file.base64 } }
+          : { inlineData: { mimeType: file.mimeType, data: file.buffer.toString("base64") } });
     }
     let lastError;
     for (const provider of providers) {
@@ -2456,7 +2464,8 @@ app.post("/api/gemini/:categoryId/execute", requireUser, requireEnabledAPICatego
         const result = await runGeminiGenerate(provider, [{ parts }]);
         const answer = categoryId === "video-understanding"
           ? extractGeminiVideoUnderstandingText(result.answer)
-          : categoryId === "translation" ? extractTranslationText(result.answer) : result.answer;
+          : categoryId === "audio-understanding" ? extractAudioUnderstandingText(result.answer)
+            : categoryId === "translation" ? extractTranslationText(result.answer) : result.answer;
         await logCapability(categoryId, provider, "success", "GEMINI_" + categoryId.toUpperCase().replace(/-/g, "_") + "_OK", "Gemini capability executed.", Date.now() - t, req.user.uid);
         res.set("Cache-Control", "no-store");
         return res.json({ ok: true, result: answer, provider: safeText(provider.name, 80), quota, durationMs: Date.now() - startedAt });

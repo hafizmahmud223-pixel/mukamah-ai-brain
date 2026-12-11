@@ -7,6 +7,7 @@ import { parseVisionImageData, extractOpenAIVisionText, extractGeminiVisionText 
 import { videoOperationDocId, isValidVeoOperationName, normalizeGcsPrefix, isGcsUriWithinPrefix, extractVeoVideoResult, readResponseBytesLimited } from "./video-generation-adapter.js";
 import { parseVideoUnderstandingData, extractGeminiVideoUnderstandingText, buildGeminiVideoModelMetadataURL } from "./video-understanding-adapter.js";
 import { parseAudioTranscriptionData, extractTranscriptionText, readSpeechOutputBytes } from "./audio-adapter.js";
+import { parseAudioUnderstandingData, buildAudioUnderstandingPrompt, extractAudioUnderstandingText } from "./audio-understanding-adapter.js";
 import { buildRealtimeClientSecretRequest, buildRealtimeClientSecretURL, extractRealtimeClientSecret } from "./realtime-voice-adapter.js";
 import { parsePdfDocumentData, validatePdfText } from "./pdf-document-adapter.js";
 import { parseOCRImageData, extractOCROpenAIText, extractOCRGeminiText } from "./ocr-adapter.js";
@@ -286,4 +287,38 @@ test("Translation adapter builds safe prompts and extracts provider formats",()=
  assert.throws(()=>extractTranslationText(""));
  assert.throws(()=>extractTranslationText({choices:[]}));
  assert.equal(extractTranslationText("x".repeat(20000)).length,16000);
+});
+
+
+test("Audio Understanding adapter validates supported audio containers and size",()=>{
+ const fixtures=[
+  ["audio/mpeg",Buffer.from("ID3\u0004\u0000\u0000\u0000\u0000\u0000\u0000","binary")],
+  ["audio/wav",Buffer.from("RIFF0000WAVE","ascii")],
+  ["audio/mp4",Buffer.from("0000ftypM4A ","ascii")],
+  ["audio/webm",Buffer.from([0x1a,0x45,0xdf,0xa3,0x00])],
+  ["audio/ogg",Buffer.from("OggS0000","ascii")],
+  ["audio/flac",Buffer.from("fLaC0000","ascii")]
+ ];
+ for(const [mime,bytes] of fixtures){
+  const data="data:"+mime+";base64,"+bytes.toString("base64");
+  const parsed=parseAudioUnderstandingData(data,1024);
+  assert.equal(parsed.mimeType,mime);
+  assert.deepEqual(parsed.buffer,bytes);
+  assert.equal(parsed.base64,bytes.toString("base64"));
+ }
+ const fake="data:audio/wav;base64,"+Buffer.from("not-a-wave").toString("base64");
+ assert.equal(parseAudioUnderstandingData(fake),null);
+ assert.equal(parseAudioUnderstandingData("data:audio/aac;base64,QUFBQQ=="),null);
+ assert.equal(parseAudioUnderstandingData("data:audio/mpeg;base64,"+Buffer.alloc(20).toString("base64"),8),null);
+ assert.equal(parseAudioUnderstandingData("not-a-data-url"),null);
+});
+
+test("Audio Understanding adapter builds bounded prompts and extracts safe results",()=>{
+ assert.match(buildAudioUnderstandingPrompt(),/অডিও/);
+ assert.match(buildAudioUnderstandingPrompt("Summarize speakers"),/Summarize speakers/);
+ assert.equal(buildAudioUnderstandingPrompt("x".repeat(3000)).length<=2200,true);
+ assert.equal(extractAudioUnderstandingText("  Two speakers discussing a plan.  "),"Two speakers discussing a plan.");
+ assert.equal(extractAudioUnderstandingText("x".repeat(25000)).length,20000);
+ assert.throws(()=>extractAudioUnderstandingText(""));
+ assert.throws(()=>extractAudioUnderstandingText({unexpected:true}));
 });
