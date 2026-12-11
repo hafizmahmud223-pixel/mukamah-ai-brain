@@ -1113,7 +1113,9 @@ app.put("/api/admin/api-categories", requireUser, requireOwner, async (req, res)
 
 // OWNER UNIVERSAL API PROVIDERS.
 // Provider credentials are encrypted at rest. Chat & Text uses the legacy AI Provider Manager.
-function publicUniversalAPIProvider(provider, index) {
+function publicUniversalAPIProvider(provider, index, categoryId = "") {
+  const adapter = getCategoryAdapterCatalog(categoryId)
+    .find(item => item.id === provider.protocol);
   return {
     id: provider.id,
     name: provider.name,
@@ -1122,7 +1124,11 @@ function publicUniversalAPIProvider(provider, index) {
     model: provider.model,
     enabled: provider.enabled === true,
     priority: Number.isInteger(provider.priority) ? provider.priority : index,
-    hasApiKey: Boolean(provider.encryptedApiKey)
+    hasApiKey: Boolean(provider.encryptedApiKey),
+    connectionTestSupported: provider.protocol === "openai-compatible",
+    executionStatus: adapter?.status === "connectivity-only"
+      ? "not-executable"
+      : adapter?.status || "unsupported"
   };
 }
 
@@ -1157,7 +1163,7 @@ app.get("/api/admin/api-providers", requireUser, requireOwner, async (req, res) 
       categoryId,
       primaryProviderId: snap.exists ? safeText(snap.data()?.primaryProviderId, 64) : "",
       providers: providers
-        .map((provider, index) => publicUniversalAPIProvider(provider, index))
+        .map((provider, index) => publicUniversalAPIProvider(provider, index, categoryId))
         .sort((a, b) => a.priority - b.priority)
     });
   } catch (error) {
@@ -1262,7 +1268,7 @@ app.put("/api/admin/api-providers", requireUser, requireOwner, async (req, res) 
       ok: true,
       categoryId,
       primaryProviderId,
-      providers: providers.map(publicUniversalAPIProvider)
+      providers: providers.map((provider, index) => publicUniversalAPIProvider(provider, index, categoryId))
     });
   } catch (error) {
     console.error("Admin universal API providers save:", error.message);
