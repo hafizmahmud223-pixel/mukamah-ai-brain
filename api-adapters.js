@@ -7,7 +7,7 @@ export const API_ADAPTERS = Object.freeze({
     name: "OpenAI-compatible REST",
     status: "connectivity-only",
     probe: "GET /models",
-    note: "Models endpoint connectivity is checked; capability execution adapters are added separately."
+    note: "Models endpoint connectivity is checked. Image Understanding execution is available through the Vision route when the selected model supports image input."
   }),
   "gemini-native": Object.freeze({
     id: "gemini-native",
