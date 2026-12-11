@@ -2024,7 +2024,8 @@ app.post("/api/gemini/:categoryId/execute", requireUser, async (req, res) => {
   const mimeRules = {
     "pdf-document": ["application/pdf", "text/plain"],
     "video-understanding": ["video/mp4", "video/webm", "video/quicktime"],
-    "audio-understanding": ["audio/mpeg", "audio/mp3", "audio/wav", "audio/x-wav", "audio/mp4", "audio/m4a", "audio/webm", "audio/ogg", "audio/flac"],\n    "ocr": ["image/png", "image/jpeg", "image/webp"]
+    "audio-understanding": ["audio/mpeg", "audio/mp3", "audio/wav", "audio/x-wav", "audio/mp4", "audio/m4a", "audio/webm", "audio/ogg", "audio/flac"],
+    "ocr": ["image/png", "image/jpeg", "image/webp"]
   };
   if (!["pdf-document", "video-understanding", "audio-understanding", "translation", "ocr"].includes(categoryId)) {
     return sendError(res, 404, "এই Gemini Category-র Execution Adapter চালু নয়।");
@@ -2045,7 +2046,8 @@ app.post("/api/gemini/:categoryId/execute", requireUser, async (req, res) => {
     const prompt = safeText(req.body?.prompt, 2000) || ({
       "pdf-document": "এই ডকুমেন্টটি বিশ্লেষণ করে মূল বিষয়, গুরুত্বপূর্ণ তথ্য ও সারাংশ দাও।",
       "video-understanding": "এই ভিডিওর বিষয়বস্তু, দৃশ্য ও গুরুত্বপূর্ণ ঘটনাগুলো সংক্ষেপে বর্ণনা করো।",
-      "audio-understanding": "এই অডিও বিশ্লেষণ করে কথাবার্তা, শব্দ ও গুরুত্বপূর্ণ তথ্য বর্ণনা করো।",\n      "ocr": "ছবির সব দৃশ্যমান লেখা হুবহু শনাক্ত করে সাজানোভাবে দাও। অনুমান করে কোনো লেখা যোগ করবে না.",
+      "audio-understanding": "এই অডিও বিশ্লেষণ করে কথাবার্তা, শব্দ ও গুরুত্বপূর্ণ তথ্য বর্ণনা করো।",
+      "ocr": "ছবির সব দৃশ্যমান লেখা হুবহু শনাক্ত করে সাজানোভাবে দাও। অনুমান করে কোনো লেখা যোগ করবে না.",
       translation: "Translate the text into " + target + ". Preserve meaning and formatting; return only the translation."
     })[categoryId];
     const parts = [{ text: categoryId === "translation" ? prompt + "\n\n" + textInput : prompt }];
