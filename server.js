@@ -2170,6 +2170,19 @@ app.post("/api/video/status", requireUser, async (req, res) => {
       } else if (typeof video.gcsUri === "string" && video.gcsUri.startsWith("gs://")) {
         result.videoUri = video.gcsUri;
       } else return res.status(502).json({ ok: false, status: "failed", error: "Veo response-এ সমর্থিত video output পাওয়া যায়নি।" });
+
+
+      await logCapability("video-generation", provider, "success", "VEO_VIDEO_COMPLETED", "Veo video generation completed.", 0, req.user.uid);
+      res.set("Cache-Control", "no-store");
+      return res.json(result);
+    }
+    return sendError(res, 404, "এই Operation-এর জন্য সক্রিয় Veo Provider পাওয়া যায়নি।");
+  } catch (error) {
+    const safe = safeProviderTestError(error);
+    return res.status(Number(error?.status) || 502).json({ ok: false, code: safe.code, error: "ভিডিওর অবস্থা বা ফলাফল আনা যায়নি। Provider credentials ও Operation যাচাই করো।" });
+  }
+});
+
 app.post("/api/video/download", requireUser, async (req, res) => {
   if (!firebaseReady) return sendError(res, 503, "Video Generation database প্রস্তুত নয়।");
   try {
@@ -2208,17 +2221,6 @@ app.post("/api/video/download", requireUser, async (req, res) => {
   } catch (error) {
     console.error("Veo Storage download failed:", error.message);
     return sendError(res, 502, "Cloud Storage থেকে ভিডিও ডাউনলোড করা যায়নি।");
-  }
-});
-
-      await logCapability("video-generation", provider, "success", "VEO_VIDEO_COMPLETED", "Veo video generation completed.", 0, req.user.uid);
-      res.set("Cache-Control", "no-store");
-      return res.json(result);
-    }
-    return sendError(res, 404, "এই Operation-এর জন্য সক্রিয় Veo Provider পাওয়া যায়নি।");
-  } catch (error) {
-    const safe = safeProviderTestError(error);
-    return res.status(Number(error?.status) || 502).json({ ok: false, code: safe.code, error: "ভিডিওর অবস্থা বা ফলাফল আনা যায়নি। Provider credentials ও Operation যাচাই করো।" });
   }
 });
 
