@@ -1126,7 +1126,7 @@ function publicUniversalAPIProvider(provider, index, categoryId = "") {
     priority: Number.isInteger(provider.priority) ? provider.priority : index,
     hasApiKey: Boolean(provider.encryptedApiKey),
     connectionTestSupported: ["openai-compatible", "gemini-native", "anthropic-messages"].includes(provider.protocol),
-    executionStatus: ["image-understanding", "image-generation", "speech-to-text", "text-to-speech", "translation", "embeddings-vector", "moderation"].includes(categoryId)
+    executionStatus: ["image-understanding", "image-generation", "speech-to-text", "text-to-speech", "translation", "embeddings-vector", "moderation", "ocr"].includes(categoryId)
       && provider.protocol === "openai-compatible"
       ? "available"
       : adapter?.status === "connectivity-only"
@@ -1645,6 +1645,55 @@ app.post("/api/capabilities/:categoryId/execute", requireUser, async (req, res) 
   } catch (error) {
     console.error("Capability execution failed:", categoryId, error.message);
     return sendError(res, 500, "Capability request সম্পন্ন করা যায়নি।");
+  }
+});
+
+// OCR: extract readable text from supported image inputs.
+app.post("/api/ocr/extract", requireUser, async (req, res) => {
+  const startedAt = Date.now();
+  if (!firebaseReady) return sendError(res, 503, "OCR database প্রস্তুত নয়।");
+  try {
+    const imageData = typeof req.body?.imageData === "string" ? req.body.imageData : "";
+    const image = validBase64Payload(imageData, 1024 * 1024);
+    if (!image || !["image/png", "image/jpeg", "image/webp"].includes(image.mimeType)) {
+      return sendError(res, 400, "PNG, JPEG অথবা WEBP ছবির সঠিক Data URL দিতে হবে (সর্বোচ্চ ১ MB)।");
+    }
+    const quota = await reserveMessage(req.user.uid, req.isAnonymous);
+    if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
+    const providers = await getEnabledOpenAIProviders("ocr");
+    if (!providers.length) return sendError(res, 503, "OCR-এর OpenAI-compatible Vision Provider চালু নেই।");
+    let lastError;
+    for (const provider of providers) {
+      const t = Date.now();
+      try {
+        const client = new OpenAI({ apiKey: decryptProviderApiKey(provider.encryptedApiKey), baseURL: provider.baseURL, timeout: 45000, maxRetries: 0 });
+        const completion = await client.chat.completions.create({
+          model: provider.model,
+          messages: [{
+            role: "user",
+            content: [
+              { type: "text", text: safeText(req.body?.prompt, 1500) || "ছবির সব দৃশ্যমান লেখা হুবহু শনাক্ত করে সাজানোভাবে দাও। অনুমান করে কোনো লেখা যোগ করবে না।" },
+              { type: "image_url", image_url: { url: imageData } }
+            ]
+          }],
+          max_tokens: 3000
+        });
+        const textResult = safeText(completion?.choices?.[0]?.message?.content, 20000);
+        if (!textResult) throw new Error("Empty OCR response");
+        await logCapability("ocr", provider, "success", "OCR_OK", "OCR completed.", Date.now() - t, req.user.uid);
+        res.set("Cache-Control", "no-store");
+        return res.json({ ok: true, text: textResult, provider: safeText(provider.name, 80), quota, durationMs: Date.now() - startedAt });
+      } catch (error) {
+        lastError = error;
+        const safe = safeProviderTestError(error);
+        await logCapability("ocr", provider, "error", safe.code, safe.message, Date.now() - t, req.user.uid, Number(error?.status || 0) || null);
+      }
+    }
+    const safe = safeProviderTestError(lastError || new Error("No OCR provider"));
+    return res.status(502).json({ ok: false, code: safe.code, error: "ছবির লেখা শনাক্ত করা যায়নি। Provider Model ও Vision support যাচাই করো।" });
+  } catch (error) {
+    console.error("OCR extraction failed:", error.message);
+    return sendError(res, 500, "ছবির লেখা শনাক্ত করা যায়নি।");
   }
 });
 
