@@ -1131,6 +1131,8 @@ function publicUniversalAPIProvider(provider, index, categoryId = "") {
       && provider.protocol === "openai-compatible"
     ) || (["image-understanding", "video-understanding", "web-search", "web-browsing", "pdf-document", "audio-understanding", "translation"].includes(categoryId)
       && provider.protocol === "gemini-native")
+      || (["video-generation", "music-generation"].includes(categoryId)
+        && provider.protocol === "vertex-ai-service-account")
       ? "available"
       : adapter?.status === "connectivity-only"
         ? "not-executable"
@@ -1414,8 +1416,9 @@ function base64UrlJson(value) {
 }
 async function getVertexAccessToken(provider) {
   const credentials = JSON.parse(decryptProviderApiKey(provider.encryptedApiKey));
-  if (!credentials?.client_email || !credentials?.private_key) {
-    throw new Error("Vertex provider credential must be a service-account JSON key");
+  if (!credentials?.client_email || !credentials?.private_key
+    || !/^https:\/\/oauth2\.googleapis\.com\/token$/.test(credentials?.token_uri || "https://oauth2.googleapis.com/token")) {
+    throw new Error("Vertex provider credential must be a valid Google service-account JSON key");
   }
   const now = Math.floor(Date.now() / 1000);
   const header = base64UrlJson({ alg: "RS256", typ: "JWT" });
@@ -1876,7 +1879,8 @@ app.post("/api/video/generate", requireUser, async (req, res) => {
           headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
           body: JSON.stringify({
             model: provider.model, store: false, input,
-            response_format: [{ type: "video", delivery: "inline", aspect_ratio: aspectRatio, duration, resolution: "720p" }]
+            response_format: [{ type: "video", delivery: "inline", aspect_ratio: aspectRatio, duration, resolution: "720p" }],
+            generation_config: { video_config: { task: image ? "image_to_video" : "text_to_video" } }
           }),
           signal: AbortSignal.timeout(240000)
         });
