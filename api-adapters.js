@@ -28,7 +28,7 @@ export const API_ADAPTERS = Object.freeze({
     name: "Google Vertex AI Service Account",
     status: "connectivity-only",
     probe: "Google OAuth service-account token exchange",
-    note: "Paste service-account JSON in the API key field; supports Vertex Gemini Omni video and Lyria music generation."
+    note: "Paste service-account JSON in the API key field; supports Veo long-running video generation and Lyria music generation."
   }),
   "piston-sandbox": Object.freeze({
     id: "piston-sandbox",
@@ -74,10 +74,8 @@ function setCapabilityStatus(categoryId, id, adapter) {
   const anthropicReady = id === "anthropic-messages"
     && ["image-understanding", "pdf-document", "translation"].includes(categoryId);
   const pistonReady = id === "piston-sandbox" && categoryId === "code-execution";
-  // Gemini Omni uses the documented Interactions API with inline video delivery.
-  // Veo's separate long-running predict API is not implemented by this adapter.
   const vertexReady = id === "vertex-ai-service-account"
-    && ["video-generation", "music-generation"].includes(categoryId);
+    && (categoryId === "music-generation" || categoryId === "video-generation");
   if (!openAIReady && !geminiReady && !anthropicReady && !vertexReady && !pistonReady) return adapter;
   adapter.status = "available";
   const notes = {
