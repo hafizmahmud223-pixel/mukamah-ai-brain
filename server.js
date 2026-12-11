@@ -337,6 +337,18 @@ async function getConfiguredAIProviders() {
   for (const provider of storedById.values()) {
     merged.push({ ...provider, credentialSource: "encrypted" });
   }
+
+  // Preserve the exact provider order saved by the Owner Provider Manager.
+  // Environment providers keep their legacy order only when no saved order exists.
+  const savedOrder = new Map(
+    stored.map((provider, index) => [provider.id, index])
+  );
+  merged.sort((a, b) => {
+    const aOrder = savedOrder.has(a.id) ? savedOrder.get(a.id) : Number.MAX_SAFE_INTEGER;
+    const bOrder = savedOrder.has(b.id) ? savedOrder.get(b.id) : Number.MAX_SAFE_INTEGER;
+    return aOrder - bOrder;
+  });
+
   return { providers: merged, activeProviderId };
 }
 
