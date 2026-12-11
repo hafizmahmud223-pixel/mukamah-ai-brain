@@ -1,0 +1,39 @@
+name: Server Syntax Check
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - feature/universal-api-category-registry
+
+jobs:
+  syntax:
+    name: Check Node.js syntax
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Validate server and adapter syntax
+        run: node --check server.js && node --check api-adapters.js
+      - name: Run adapter registry tests
+        run: npm test
+      - name: Validate inline frontend JavaScript
+        run: |
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          html = Path("index.html").read_text(encoding="utf-8")
+          scripts = re.findall(r"<script\b[^>]*>([\s\S]*?)</script\s*>", html, re.IGNORECASE)
+          if not scripts:
+              raise SystemExit("No inline JavaScript blocks found")
+          for index, script in enumerate(scripts, 1):
+              Path(f"/tmp/mukamah-inline-{index}.js").write_text(script, encoding="utf-8")
+          print(f"Extracted {len(scripts)} inline JavaScript blocks")
+          PY
+          for file in /tmp/mukamah-inline-*.js; do node --check "$file"; done
