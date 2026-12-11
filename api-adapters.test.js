@@ -5,6 +5,7 @@ import { normalizeAllowedHosts, validateCustomRestURL, assertPublicCustomRestHos
 import { extractOpenAIImageResult, extractGeminiImageResult } from "./image-generation-adapter.js";
 import { parseVisionImageData, extractOpenAIVisionText, extractGeminiVisionText } from "./vision-adapter.js";
 import { videoOperationDocId, isValidVeoOperationName, normalizeGcsPrefix, isGcsUriWithinPrefix, extractVeoVideoResult, readResponseBytesLimited } from "./video-generation-adapter.js";
+import { parseVideoUnderstandingData, extractGeminiVideoUnderstandingText, buildGeminiVideoModelMetadataURL } from "./video-understanding-adapter.js";
 const categories=["image-generation","image-understanding","video-generation","video-understanding","web-search","web-browsing","speech-to-text","text-to-speech","realtime-voice","pdf-document","ocr","translation","audio-understanding","music-generation","embeddings-vector","moderation","code-execution"];
 test("registry exposes all 17 non-chat capability categories",()=>assert.deepEqual(getAPIAdapterCatalog().map(x=>x.categoryId),categories));
 test("implemented adapters are available for supported category pairs",()=>{
@@ -104,4 +105,32 @@ test("video provider response reader enforces streaming byte limits",async()=>{
  const response=new Response(new Uint8Array([1,2,3]));
  assert.deepEqual([...await readResponseBytesLimited(response,3)],[1,2,3]);
  await assert.rejects(readResponseBytesLimited(new Response(new Uint8Array([1,2,3,4])),3),/size limit/);
+});
+
+test("Video Understanding parser accepts valid MP4, WebM and QuickTime signatures",()=>{
+ const mp4=Buffer.concat([Buffer.from([0,0,0,24]),Buffer.from("ftyp"),Buffer.from("isom"),Buffer.alloc(8)]);
+ const webm=Buffer.from([0x1a,0x45,0xdf,0xa3,0x93,0x42]);
+ const mov=Buffer.concat([Buffer.from([0,0,0,20]),Buffer.from("ftyp"),Buffer.from("qt  "),Buffer.alloc(8)]);
+ for(const [mime,bytes] of [["video/mp4",mp4],["video/webm",webm],["video/quicktime",mov]]) {
+  const result=parseVideoUnderstandingData("data:"+mime+";base64,"+bytes.toString("base64"),1024);
+  assert.equal(result.mimeType,mime);
+  assert.deepEqual(result.buffer,bytes);
+  assert.equal(result.base64,bytes.toString("base64"));
+ }
+});
+
+test("Video Understanding rejects spoofed MIME, malformed base64 and oversized videos",()=>{
+ const mp4=Buffer.concat([Buffer.from([0,0,0,24]),Buffer.from("ftyp"),Buffer.from("isom"),Buffer.alloc(8)]);
+ assert.equal(parseVideoUnderstandingData("data:video/mp4;base64,"+Buffer.from("not a video").toString("base64")),null);
+ assert.equal(parseVideoUnderstandingData("data:video/mp4;base64,"+mp4.toString("base64").slice(0,-2)+"!!"),null);
+ assert.equal(parseVideoUnderstandingData("data:video/mp4;base64,"+mp4.toString("base64"),4),null);
+ assert.equal(parseVideoUnderstandingData("data:video/x-msvideo;base64,"+mp4.toString("base64")),null);
+});
+
+test("Gemini Video Understanding response and model metadata URL are normalized",()=>{
+ assert.equal(extractGeminiVideoUnderstandingText("A person walks across a street."),"A person walks across a street.");
+ assert.throws(()=>extractGeminiVideoUnderstandingText("   "));
+ const url=buildGeminiVideoModelMetadataURL("https://generativelanguage.googleapis.com/v1beta","gemini-2.5-flash","test-key");
+ assert.equal(url.pathname,"/v1beta/models/gemini-2.5-flash");
+ assert.equal(url.searchParams.get("key"),"test-key");
 });

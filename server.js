@@ -9,6 +9,7 @@ import { normalizeAllowedHosts, validateCustomRestURL, assertPublicCustomRestHos
 import { extractOpenAIImageResult, extractGeminiImageResult } from "./image-generation-adapter.js";
 import { parseVisionImageData, extractOpenAIVisionText, extractGeminiVisionText } from "./vision-adapter.js";
 import { videoOperationDocId, isValidVeoOperationName, normalizeGcsPrefix, isGcsUriWithinPrefix, extractVeoVideoResult, readJsonResponseLimited, readResponseBytesLimited } from "./video-generation-adapter.js";
+import { parseVideoUnderstandingData, extractGeminiVideoUnderstandingText, buildGeminiVideoModelMetadataURL } from "./video-understanding-adapter.js";
 
 dotenv.config();
 
@@ -1367,7 +1368,7 @@ function safeProviderTestError(error) {
   return { code: "TEST_FAILED", message: "সংযোগ পরীক্ষা ব্যর্থ হয়েছে। API URL, Key ও Protocol যাচাই করো।" };
 }
 
-async function probeUniversalAPIProvider(provider, apiKey) {
+async function probeUniversalAPIProvider(provider, apiKey, categoryId = "") {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 12000);
   try {
@@ -1400,12 +1401,16 @@ async function probeUniversalAPIProvider(provider, apiKey) {
     }
     const base = new URL(provider.baseURL);
     if (provider.protocol === "gemini-native") {
-      if (!base.pathname.replace(/\/$/, "").endsWith("/v1beta")) {
-        base.pathname = base.pathname.replace(/\/$/, "") + "/v1beta";
+      if (categoryId === "video-understanding") {
+        endpoint = buildGeminiVideoModelMetadataURL(provider.baseURL, provider.model, apiKey);
+      } else {
+        if (!base.pathname.replace(/\/$/, "").endsWith("/v1beta")) {
+          base.pathname = base.pathname.replace(/\/$/, "") + "/v1beta";
+        }
+        base.pathname = base.pathname.replace(/\/$/, "") + "/models";
+        base.searchParams.set("key", apiKey);
+        endpoint = base;
       }
-      base.pathname = base.pathname.replace(/\/$/, "") + "/models";
-      base.searchParams.set("key", apiKey);
-      endpoint = base;
     } else if (provider.protocol === "anthropic-messages") {
       if (!base.pathname.replace(/\/$/, "").endsWith("/v1")) {
         base.pathname = base.pathname.replace(/\/$/, "") + "/v1";
@@ -1429,6 +1434,14 @@ async function probeUniversalAPIProvider(provider, apiKey) {
       const error = new Error("Provider probe failed");
       error.status = response.status;
       throw error;
+    }
+    if (provider.protocol === "gemini-native" && categoryId === "video-understanding") {
+      const metadata = await response.json().catch(() => ({}));
+      const methods = Array.isArray(metadata?.supportedGenerationMethods) ? metadata.supportedGenerationMethods : [];
+      if (!methods.includes("generateContent")) {
+        throw new Error("Gemini model metadata does not advertise generateContent support");
+      }
+      return { message: "Gemini Model metadata সফল; generateContent method সমর্থিত। Video input support বাস্তব sample request-এ আলাদাভাবে যাচাই করতে হবে।" };
     }
     return { message: "Provider Models endpoint সফলভাবে উত্তর দিয়েছে।" };
   } catch (error) {
@@ -1462,6 +1475,7 @@ async function runGeminiGenerate(provider, contents, tools = undefined) {
     const response = await fetch(base + "/models/" + encodeURIComponent(model) + ":generateContent?key=" + encodeURIComponent(apiKey), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      redirect: "error",
       signal: controller.signal,
       body: JSON.stringify({
         contents,
@@ -1469,7 +1483,7 @@ async function runGeminiGenerate(provider, contents, tools = undefined) {
         generationConfig: { maxOutputTokens: 3000 }
       })
     });
-    const payload = await response.json().catch(() => ({}));
+    const payload = await readJsonResponseLimited(response, 2 * 1024 * 1024);
     if (!response.ok) {
       const error = new Error("Gemini generateContent request failed");
       error.status = response.status;
@@ -2388,9 +2402,16 @@ app.post("/api/gemini/:categoryId/execute", requireUser, requireEnabledAPICatego
   if (!firebaseReady) return sendError(res, 503, "Gemini Capability database প্রস্তুত নয়।");
   try {
     const textInput = safeText(req.body?.text, 10000);
-    const file = req.body?.fileData ? validBase64Payload(req.body.fileData, 1024 * 1024) : null;
+    const rawFile = req.body?.fileData;
+    const file = categoryId === "video-understanding"
+      ? parseVideoUnderstandingData(rawFile, 1024 * 1024)
+      : rawFile ? validBase64Payload(rawFile, 1024 * 1024) : null;
     if (categoryId === "translation" && !textInput) return sendError(res, 400, "অনুবাদের জন্য Text দিতে হবে।");
-    if (categoryId !== "translation" && (!file || !mimeRules[categoryId].includes(file.mimeType))) {
+    if (categoryId === "video-understanding" && !file) {
+      return sendError(res, 400, "সঠিক MP4, WebM অথবা QuickTime ভিডিও Data URL দিতে হবে (সর্বোচ্চ ১ MB)।");
+    }
+    if (categoryId !== "translation" && categoryId !== "video-understanding"
+      && (!file || !mimeRules[categoryId].includes(file.mimeType))) {
       return sendError(res, 400, "এই Category-র জন্য সমর্থিত File Data URL দিতে হবে (সর্বোচ্চ ১ MB)।");
     }
     const quota = await reserveMessage(req.user.uid, req.isAnonymous);
@@ -2406,15 +2427,22 @@ app.post("/api/gemini/:categoryId/execute", requireUser, requireEnabledAPICatego
       translation: "Translate the text into " + target + ". Preserve meaning and formatting; return only the translation."
     })[categoryId];
     const parts = [{ text: categoryId === "translation" ? prompt + "\n\n" + textInput : prompt }];
-    if (file) parts.push({ inlineData: { mimeType: file.mimeType, data: file.buffer.toString("base64") } });
+    if (file) {
+      parts.push(categoryId === "video-understanding"
+        ? { inlineData: { mimeType: file.mimeType, data: file.base64 } }
+        : { inlineData: { mimeType: file.mimeType, data: file.buffer.toString("base64") } });
+    }
     let lastError;
     for (const provider of providers) {
       const t = Date.now();
       try {
         const result = await runGeminiGenerate(provider, [{ parts }]);
+        const answer = categoryId === "video-understanding"
+          ? extractGeminiVideoUnderstandingText(result.answer)
+          : result.answer;
         await logCapability(categoryId, provider, "success", "GEMINI_" + categoryId.toUpperCase().replace(/-/g, "_") + "_OK", "Gemini capability executed.", Date.now() - t, req.user.uid);
         res.set("Cache-Control", "no-store");
-        return res.json({ ok: true, result: result.answer, provider: safeText(provider.name, 80), quota, durationMs: Date.now() - startedAt });
+        return res.json({ ok: true, result: answer, provider: safeText(provider.name, 80), quota, durationMs: Date.now() - startedAt });
       } catch (error) {
         lastError = error;
         const safe = safeProviderTestError(error);
@@ -2663,7 +2691,7 @@ app.post("/api/admin/api-providers/test", requireUser, requireOwner, async (req,
     }
 
     const apiKey = provider.encryptedApiKey ? decryptProviderApiKey(provider.encryptedApiKey) : "";
-    const probeResult = await probeUniversalAPIProvider(provider, apiKey);
+    const probeResult = await probeUniversalAPIProvider(provider, apiKey, categoryId);
 
     const durationMs = Date.now() - startedAt;
     const probeMessage = safeText(probeResult?.message, 240);
