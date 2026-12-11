@@ -394,7 +394,7 @@ test("Code Execution request validation rejects malformed and oversized inputs",
  assert.throws(()=>normalizeCodeExecutionRequest({language:"python",version:"3.12",code:"x",stdin:"x".repeat(5001)}));
  assert.throws(()=>normalizeCodeExecutionRequest({language:"python",version:"3.12",code:"x",args:Array(21).fill("a")}));
  assert.throws(()=>normalizeCodeExecutionRequest({language:"python",version:"3.12",code:"x",args:[1]}));
- assert.throws(()=>normalizeCodeExecutionRequest({language:"python",version:"3.12",code:"x",args:["bad\\narg"]}));
+ assert.throws(()=>normalizeCodeExecutionRequest({language:"python",version:"3.12",code:"x",args:["bad\narg"]}));
  assert.throws(()=>normalizeCodeExecutionRequest({language:"python;rm",version:"3.12",code:"x"}));
 });
 test("Code Execution response normalization bounds output and rejects malformed fields",()=>{
