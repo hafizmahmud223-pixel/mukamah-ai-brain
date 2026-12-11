@@ -2061,7 +2061,7 @@ app.post("/api/video/generate", requireUser, async (req, res) => {
     const aspectRatio = ["9:16", "16:9"].includes(req.body?.aspectRatio) ? req.body.aspectRatio : "16:9";
     const durationSeconds = [4, 6, 8].includes(Number(req.body?.durationSeconds)) ? Number(req.body.durationSeconds) : 8;
     const sampleCount = Math.min(4, Math.max(1, Number.isInteger(Number(req.body?.sampleCount)) ? Number(req.body.sampleCount) : 1));
-    const storageUri = typeof req.body?.storageUri === "string" && req.body.storageUri.startsWith("gs://") ? req.body.storageUri : "";
+    const storageUri = safeText(process.env.VERTEX_VIDEO_STORAGE_URI, 1000).startsWith("gs://") ? safeText(process.env.VERTEX_VIDEO_STORAGE_URI, 1000) : "";
     const quota = await reserveMessage(req.user.uid, req.isAnonymous);
     if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
     const providers = (await getEnabledVertexProviders("video-generation")).filter(provider =>
