@@ -1,9 +1,24 @@
 import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
-import OpenAI from "openai";
+import OpenAI, { toFile } from "openai";
 import admin from "firebase-admin";
 import crypto from "node:crypto";
+import { getAPIAdapterCatalog, getCategoryAdapterCatalog } from "./api-adapters.js";
+import { normalizeAllowedHosts, validateCustomRestURL, assertPublicCustomRestHost, extractCustomRestResult, requestCustomRest } from "./custom-rest-adapter.js";
+import { extractOpenAIImageResult, extractGeminiImageResult } from "./image-generation-adapter.js";
+import { parseVisionImageData, extractOpenAIVisionText, extractGeminiVisionText } from "./vision-adapter.js";
+import { videoOperationDocId, isValidVeoOperationName, normalizeGcsPrefix, isGcsUriWithinPrefix, extractVeoVideoResult, readJsonResponseLimited, readResponseBytesLimited } from "./video-generation-adapter.js";
+import { parseVideoUnderstandingData, extractGeminiVideoUnderstandingText, buildGeminiVideoModelMetadataURL } from "./video-understanding-adapter.js";
+import { parseAudioTranscriptionData, extractTranscriptionText, readSpeechOutputBytes } from "./audio-adapter.js";
+import { parseAudioUnderstandingData, buildAudioUnderstandingPrompt, extractAudioUnderstandingText } from "./audio-understanding-adapter.js";
+import { buildRealtimeClientSecretRequest, buildRealtimeClientSecretURL, extractRealtimeClientSecret } from "./realtime-voice-adapter.js";
+import { parsePdfDocumentData as parsePdfDocumentDataStrict, validatePdfText } from "./pdf-document-adapter.js";
+import { parseOCRImageData, extractOCROpenAIText, extractOCRGeminiText } from "./ocr-adapter.js";
+import { normalizeTranslationInput, normalizeTranslationTarget, buildTranslationPrompt, extractTranslationText } from "./translation-adapter.js";
+import { normalizeEmbeddingInput, extractEmbeddingResult } from "./embedding-adapter.js";
+import { normalizeModerationInput, extractModerationResult } from "./moderation-adapter.js";
+import { normalizeCodeExecutionRequest, extractCodeExecutionResult } from "./code-execution-adapter.js";
 
 dotenv.config();
 
@@ -20,7 +35,7 @@ app.use(cors({
     ? process.env.CORS_ORIGIN.split(",").map(v => v.trim())
     : true
 }));
-app.use(express.json({ limit: "2mb" }));
+app.use(express.json({ limit: "12mb" }));
 
 function initFirebase() {
   if (admin.apps.length) return;
@@ -287,6 +302,11 @@ function normalizeProviderBaseURL(value) {
     throw new Error("API URL অবশ্যই নিরাপদ HTTPS URL হতে হবে; username, password, query বা hash দেওয়া যাবে না।");
   }
   return parsed.toString().replace(/\/$/, "");
+}
+function appendProviderPath(baseURL, path) {
+  const endpoint = new URL(baseURL);
+  endpoint.pathname = endpoint.pathname.replace(/\/+$/, "") + "/" + path.replace(/^\/+/, "");
+  return endpoint;
 }
 function environmentAIProviders() {
   const providers = [];
@@ -967,6 +987,1845 @@ const OWNER_SETTING_LIMITS = Object.freeze({
   brandDescription: 600,
   studentEligibility: 1200
 });
+// OWNER UNIVERSAL API CATEGORY REGISTRY.
+// Category metadata is stored separately from provider credentials.
+// Chat & Text remains linked to the existing AI Provider Manager.
+const DEFAULT_API_CATEGORIES = [
+  { id: "chat-text", name: "Chat & Text AI", description: "বিদ্যমান AI Provider Manager-এর সঙ্গে সংযুক্ত", enabled: true, systemManaged: true },
+  { id: "image-generation", name: "Image Generation", description: "ছবি তৈরি করার API", enabled: true },
+  { id: "image-understanding", name: "Image Understanding / Vision", description: "ছবি বিশ্লেষণ ও বোঝার API", enabled: true },
+  { id: "video-generation", name: "Video Generation", description: "ভিডিও তৈরি করার API", enabled: true },
+  { id: "video-understanding", name: "Video Understanding", description: "ভিডিও বিশ্লেষণের API", enabled: true },
+  { id: "web-search", name: "Web Search", description: "ওয়েবে তথ্য খোঁজার API", enabled: true },
+  { id: "web-browsing", name: "Web Browsing", description: "ওয়েব পেজ পড়া ও বিশ্লেষণের API", enabled: true },
+  { id: "speech-to-text", name: "Speech-to-Text", description: "কথাকে লেখায় রূপান্তর", enabled: true },
+  { id: "text-to-speech", name: "Text-to-Speech", description: "লেখাকে কণ্ঠে রূপান্তর", enabled: true },
+  { id: "realtime-voice", name: "Real-time Voice AI", description: "রিয়েল-টাইম ভয়েস কথোপকথন", enabled: true },
+  { id: "pdf-document", name: "PDF & Document AI", description: "PDF ও ডকুমেন্ট বিশ্লেষণ", enabled: true },
+  { id: "ocr", name: "OCR", description: "ছবি থেকে লেখা শনাক্ত", enabled: true },
+  { id: "translation", name: "Translation AI", description: "ভাষা অনুবাদের API", enabled: true },
+  { id: "audio-understanding", name: "Audio Understanding", description: "অডিও বিশ্লেষণের API", enabled: true },
+  { id: "music-generation", name: "Music Generation", description: "সঙ্গীত তৈরির API", enabled: true },
+  { id: "embeddings-vector", name: "Embeddings & Vector Search", description: "Embedding ও vector search", enabled: true },
+  { id: "moderation", name: "Moderation API", description: "কনটেন্ট নিরাপত্তা যাচাই", enabled: true },
+  { id: "code-execution", name: "Code Execution", description: "নিরাপদ code execution service", enabled: true }
+].map((category, index) => ({ ...category, sortOrder: index }));
+
+function publicAPICategory(category, index) {
+  return {
+    id: category.id,
+    name: category.name,
+    description: category.description || "",
+    enabled: category.enabled !== false,
+    sortOrder: Number.isInteger(category.sortOrder) ? category.sortOrder : index,
+    ...(category.systemManaged === true ? { systemManaged: true } : {})
+  };
+}
+
+// Owner-only capability adapter catalog for the future Universal API UI.
+app.get("/api/admin/api-adapters", requireUser, requireOwner, async (req, res) => {
+  try {
+    const categoryId = safeText(req.query.categoryId, 64);
+    res.set("Cache-Control", "no-store");
+    if (categoryId) {
+      if (categoryId === "chat-text") {
+        return res.json({
+          ok: true,
+          categoryId,
+          managedBy: "existing-ai-provider-manager",
+          adapters: []
+        });
+      }
+      const category = await getAPICategoryById(categoryId);
+      if (!category) return sendError(res, 404, "API Category পাওয়া যায়নি।");
+      return res.json({
+        ok: true,
+        categoryId,
+        adapters: getCategoryAdapterCatalog(categoryId)
+      });
+    }
+    return res.json({ ok: true, adapters: getAPIAdapterCatalog() });
+  } catch (error) {
+    console.error("Admin API adapter catalog:", error.message);
+    return sendError(res, 500, "API Adapter তালিকা লোড করা যায়নি।");
+  }
+});
+
+app.get("/api/admin/api-categories", requireUser, requireOwner, async (_req, res) => {
+  try {
+    if (!firebaseReady) return sendError(res, 503, "API Category Registry-এর database প্রস্তুত নয়।");
+    const snap = await db.collection("adminSettings").doc("apiCategories").get();
+    const saved = snap.exists && Array.isArray(snap.data()?.categories)
+      ? snap.data().categories
+      : DEFAULT_API_CATEGORIES;
+    const categories = saved
+      .map((category, index) => publicAPICategory(category, index))
+      .sort((a, b) => a.sortOrder - b.sortOrder);
+    res.set("Cache-Control", "no-store");
+    return res.json({ ok: true, categories, source: snap.exists ? "firestore" : "defaults" });
+  } catch (error) {
+    console.error("Admin API categories read:", error.message);
+    return sendError(res, 500, "API Category তালিকা লোড করা যায়নি।");
+  }
+});
+
+app.put("/api/admin/api-categories", requireUser, requireOwner, async (req, res) => {
+  try {
+    if (!firebaseReady) return sendError(res, 503, "API Category Registry-এর database প্রস্তুত নয়।");
+    const input = req.body || {};
+    if (!Array.isArray(input.categories)) return sendError(res, 400, "API Category তালিকা সঠিক নয়।");
+    if (input.categories.length > 100) {
+      return sendError(res, 400, "সর্বোচ্চ ১০০টি API Category রাখা যাবে।");
+    }
+
+    const ref = db.collection("adminSettings").doc("apiCategories");
+    const existingSnap = await ref.get();
+    const existing = existingSnap.exists && Array.isArray(existingSnap.data()?.categories)
+      ? existingSnap.data().categories
+      : DEFAULT_API_CATEGORIES;
+    const existingById = new Map(existing.map(category => [category.id, category]));
+    const seen = new Set();
+    const categories = [];
+
+    for (let index = 0; index < input.categories.length; index++) {
+      const item = input.categories[index];
+      const id = safeText(item?.id, 64);
+      const name = safeText(item?.name, 80);
+      const description = safeText(item?.description, 240);
+      if (!/^[a-zA-Z0-9_-]{1,64}$/.test(id) || seen.has(id)) {
+        return sendError(res, 400, "প্রতিটি Category ID আলাদা এবং সঠিক হতে হবে।");
+      }
+      if (!name || typeof item.enabled !== "boolean") {
+        return sendError(res, 400, "প্রতিটি Category-এর নাম ও Enabled অবস্থা দিতে হবে।");
+      }
+      const previous = existingById.get(id);
+      if (previous?.systemManaged === true && item.delete === true) {
+        return sendError(res, 400, "বিদ্যমান Chat & Text AI Category মুছে ফেলা যাবে না; এটি AI Provider Manager-এর সঙ্গে যুক্ত।");
+      }
+      seen.add(id);
+      categories.push({
+        id,
+        name,
+        description,
+        enabled: item.enabled,
+        sortOrder: index,
+        ...(previous?.systemManaged === true ? { systemManaged: true } : {})
+      });
+    }
+
+    // Keep the existing Chat & Text entry so chat provider configuration is never orphaned.
+    const chatCategory = existingById.get("chat-text") || DEFAULT_API_CATEGORIES[0];
+    if (!seen.has("chat-text")) {
+      categories.unshift(publicAPICategory(chatCategory, 0));
+      categories.forEach((category, index) => { category.sortOrder = index; });
+    }
+
+    // Remove orphaned provider documents when an owner deletes a category.
+    // This also removes encrypted credentials belonging only to that category.
+    const retainedIds = new Set(categories.map(category => category.id));
+    const removedIds = existing
+      .filter(category => category?.id && !retainedIds.has(category.id) && category.id !== "chat-text")
+      .map(category => category.id);
+    const batch = db.batch();
+    for (const removedId of removedIds) {
+      if (/^[a-zA-Z0-9_-]{1,64}$/.test(removedId)) {
+        batch.delete(db.collection("adminSettings").doc("apiProviders_" + removedId));
+      }
+    }
+    batch.set(ref, {
+      categories,
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedBy: req.user.uid
+    });
+    await batch.commit();
+    res.set("Cache-Control", "no-store");
+    return res.json({ ok: true, categories, removedProviderConfigs: removedIds.length });
+  } catch (error) {
+    console.error("Admin API categories write:", error.message);
+    return sendError(res, 500, "API Category তালিকা সংরক্ষণ করা যায়নি।");
+  }
+});
+
+// OWNER UNIVERSAL API PROVIDERS.
+// Provider credentials are encrypted at rest. Chat & Text uses the legacy AI Provider Manager.
+function publicUniversalAPIProvider(provider, index, categoryId = "") {
+  const adapter = getCategoryAdapterCatalog(categoryId)
+    .find(item => item.id === provider.protocol);
+  return {
+    id: provider.id,
+    name: provider.name,
+    protocol: provider.protocol,
+    baseURL: provider.baseURL,
+    model: provider.model,
+    enabled: provider.enabled === true,
+    priority: Number.isInteger(provider.priority) ? provider.priority : index,
+    hasApiKey: Boolean(provider.encryptedApiKey),
+    connectionTestSupported: ["openai-compatible", "gemini-native", "anthropic-messages", "vertex-ai-service-account", "piston-sandbox"].includes(provider.protocol),
+    executionStatus: (
+      ["image-understanding", "image-generation", "speech-to-text", "text-to-speech", "translation", "embeddings-vector", "moderation", "ocr", "realtime-voice"].includes(categoryId)
+      && provider.protocol === "openai-compatible"
+    ) || (["image-generation", "image-understanding", "video-understanding", "web-search", "web-browsing", "pdf-document", "audio-understanding", "translation", "ocr"].includes(categoryId)
+      && provider.protocol === "gemini-native")
+      || (["image-understanding", "pdf-document", "translation"].includes(categoryId)
+        && provider.protocol === "anthropic-messages")
+      || (categoryId === "music-generation"
+        && provider.protocol === "vertex-ai-service-account" && provider.model === "lyria-002")
+      || (categoryId === "video-generation"
+        && provider.protocol === "vertex-ai-service-account"
+        && ["veo-3.1-generate-001", "veo-3.1-fast-generate-001"].includes(provider.model)
+        && new URL(provider.baseURL).pathname.endsWith("/models"))
+      || (["translation", "embeddings-vector", "moderation"].includes(categoryId)
+        && provider.protocol === "custom-rest")
+      ? "available"
+      : adapter?.status === "connectivity-only"
+        ? "not-executable"
+        : adapter?.status || "unsupported"
+  };
+}
+
+async function getAPICategoryById(categoryId) {
+  const snap = await db.collection("adminSettings").doc("apiCategories").get();
+  const categories = snap.exists && Array.isArray(snap.data()?.categories)
+    ? snap.data().categories
+    : DEFAULT_API_CATEGORIES;
+  return categories.find(category => category.id === categoryId) || null;
+}
+
+function requireEnabledAPICategory(categoryIdOrResolver) {
+  return async (req, res, next) => {
+    try {
+      if (!firebaseReady) return sendError(res, 503, "API Category database প্রস্তুত নয়।");
+      const categoryId = typeof categoryIdOrResolver === "function"
+        ? categoryIdOrResolver(req)
+        : categoryIdOrResolver;
+      const category = await getAPICategoryById(categoryId);
+      if (!category) return sendError(res, 404, "API Category পাওয়া যায়নি।");
+      if (category.enabled === false) return sendError(res, 403, "এই AI Capability বর্তমানে বন্ধ রাখা হয়েছে।");
+      return next();
+    } catch (error) {
+      console.error("API category access check failed:", error.message);
+      return sendError(res, 503, "API Category যাচাই করা যায়নি।");
+    }
+  };
+}
+
+app.get("/api/admin/api-providers", requireUser, requireOwner, async (req, res) => {
+  try {
+    if (!firebaseReady) return sendError(res, 503, "API Provider database প্রস্তুত নয়।");
+    const categoryId = safeText(req.query.categoryId, 64);
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(categoryId)) {
+      return sendError(res, 400, "সঠিক API Category ID দিতে হবে।");
+    }
+    if (categoryId === "chat-text") {
+      return sendError(res, 400, "Chat & Text AI আগের AI Provider Manager থেকে পরিচালিত হয়।");
+    }
+    const category = await getAPICategoryById(categoryId);
+    if (!category) return sendError(res, 404, "API Category পাওয়া যায়নি।");
+
+    const snap = await db.collection("adminSettings").doc("apiProviders_" + categoryId).get();
+    const providers = snap.exists && Array.isArray(snap.data()?.providers)
+      ? snap.data().providers
+      : [];
+    res.set("Cache-Control", "no-store");
+    return res.json({
+      ok: true,
+      categoryId,
+      primaryProviderId: snap.exists ? safeText(snap.data()?.primaryProviderId, 64) : "",
+      providers: providers
+        .map((provider, index) => publicUniversalAPIProvider(provider, index, categoryId))
+        .sort((a, b) => a.priority - b.priority)
+    });
+  } catch (error) {
+    console.error("Admin universal API providers read:", error.message);
+    return sendError(res, 500, "API Provider তালিকা লোড করা যায়নি।");
+  }
+});
+
+app.put("/api/admin/api-providers", requireUser, requireOwner, async (req, res) => {
+  try {
+    if (!firebaseReady) return sendError(res, 503, "API Provider database প্রস্তুত নয়।");
+    const input = req.body || {};
+    const categoryId = safeText(input.categoryId, 64);
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(categoryId)) {
+      return sendError(res, 400, "সঠিক API Category ID দিতে হবে।");
+    }
+    if (categoryId === "chat-text") {
+      return sendError(res, 400, "Chat & Text AI আগের AI Provider Manager থেকেই পরিচালনা করতে হবে।");
+    }
+    const category = await getAPICategoryById(categoryId);
+    if (!category) return sendError(res, 404, "API Category পাওয়া যায়নি।");
+    if (!Array.isArray(input.providers)) {
+      return sendError(res, 400, "API Provider তালিকা সঠিক নয়।");
+    }
+    if (input.providers.length > 20) {
+      return sendError(res, 400, "প্রতি Category-তে সর্বোচ্চ ২০টি Provider রাখা যাবে।");
+    }
+
+    const ref = db.collection("adminSettings").doc("apiProviders_" + categoryId);
+    const existingSnap = await ref.get();
+    const oldProviders = existingSnap.exists && Array.isArray(existingSnap.data()?.providers)
+      ? existingSnap.data().providers
+      : [];
+    const oldById = new Map(oldProviders.map(provider => [provider.id, provider]));
+    const seen = new Set();
+    const providers = [];
+
+    for (let index = 0; index < input.providers.length; index++) {
+      const item = input.providers[index];
+      const id = safeText(item?.id, 64);
+      const name = safeText(item?.name, 80);
+      const model = safeText(item?.model, 160);
+      const protocol = safeText(item?.protocol || "openai-compatible", 40).toLowerCase();
+      if (!/^[a-zA-Z0-9_-]{1,64}$/.test(id) || seen.has(id)) {
+        return sendError(res, 400, "প্রতিটি Provider ID আলাদা ও সঠিক হতে হবে।");
+      }
+      seen.add(id);
+      if (!name || !model || typeof item.enabled !== "boolean") {
+        return sendError(res, 400, "Provider-এর নাম, Model ও Enabled অবস্থা দিতে হবে।");
+      }
+      const supportedAdapterIds = getCategoryAdapterCatalog(categoryId).map(adapter => adapter.id);
+      if (!supportedAdapterIds.includes(protocol)) {
+        return sendError(res, 400, "এই Category-এর জন্য নির্বাচিত Protocol সমর্থিত নয়। API Adapter তালিকা দেখে নির্বাচন করো।");
+      }
+
+      let baseURL;
+      try {
+        if (protocol === "custom-rest") {
+          const allowedHosts = normalizeAllowedHosts(process.env.CUSTOM_REST_ALLOWED_HOSTS);
+          const customURL = validateCustomRestURL(item.baseURL, allowedHosts);
+          await assertPublicCustomRestHost(customURL.hostname);
+          baseURL = customURL.toString().replace(/\/$/, "");
+        } else {
+          baseURL = normalizeProviderBaseURL(item.baseURL);
+        }
+      } catch (error) { return sendError(res, 400, error.message); }
+
+      const previous = oldById.get(id);
+      let encryptedApiKey = previous?.encryptedApiKey || null;
+      if (item.removeApiKey === true) encryptedApiKey = null;
+      const newApiKey = typeof item.apiKey === "string" ? item.apiKey.trim() : "";
+      if (newApiKey) {
+        if (newApiKey.length > 8000) return sendError(res, 400, "API Key অনেক বড়।");
+        try { encryptedApiKey = encryptProviderApiKey(newApiKey); }
+        catch (error) {
+          console.error("Universal API key encryption unavailable:", error.message);
+          return sendError(res, 503, "API Key এনক্রিপশনের ব্যবস্থা প্রস্তুত নয়।");
+        }
+      }
+      // Piston-compatible public runners may be configured without a token.
+      if (!encryptedApiKey && protocol !== "piston-sandbox") {
+        return sendError(res, 400, "এই Provider সংরক্ষণের জন্য API Key বা Service Account দিতে হবে।");
+      }
+
+      providers.push({
+        id,
+        name,
+        protocol,
+        baseURL,
+        model,
+        enabled: item.enabled,
+        priority: index,
+        encryptedApiKey
+      });
+    }
+
+    const primaryProviderId = safeText(input.primaryProviderId, 64);
+    if (primaryProviderId) {
+      const primary = providers.find(provider => provider.id === primaryProviderId);
+      const primaryHasCredential = primary && (
+        primary.protocol === "piston-sandbox" || Boolean(primary.encryptedApiKey)
+      );
+      if (!primary || !primary.enabled || !primaryHasCredential) {
+        return sendError(res, 400, "Primary Provider চালু থাকতে হবে এবং প্রয়োজনীয় Credential সংরক্ষিত থাকতে হবে।");
+      }
+    }
+
+    await ref.set({
+      categoryId,
+      primaryProviderId,
+      providers,
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedBy: req.user.uid
+    });
+    res.set("Cache-Control", "no-store");
+    return res.json({
+      ok: true,
+      categoryId,
+      primaryProviderId,
+      providers: providers.map((provider, index) => publicUniversalAPIProvider(provider, index, categoryId))
+    });
+  } catch (error) {
+    console.error("Admin universal API providers save:", error.message);
+    return sendError(res, 500, "API Provider Settings সংরক্ষণ করা যায়নি।");
+  }
+});
+
+// OWNER UNIVERSAL API CONNECTION TESTS AND ERROR HISTORY.
+// Tests use the provider's OpenAI-compatible Models endpoint (no generation request).
+function safeProviderTestError(error) {
+  const status = Number(error?.status || error?.response?.status || 0);
+  if (status === 401 || status === 403) return { code: "AUTH_ERROR", message: "API Key গ্রহণ করা হয়নি। Key ও Provider permissions যাচাই করো।" };
+  if (status === 404) return { code: "ENDPOINT_NOT_FOUND", message: "Models endpoint পাওয়া যায়নি। API Base URL যাচাই করো।" };
+  if (status === 429) return { code: "RATE_LIMITED", message: "Provider rate limit দিয়েছে। কিছুক্ষণ পরে আবার চেষ্টা করো।" };
+  if (status >= 500) return { code: "PROVIDER_ERROR", message: "Provider সার্ভারে সমস্যা হয়েছে। পরে আবার চেষ্টা করো।" };
+  if (error?.name === "APIConnectionTimeoutError" || error?.name === "AbortError" || error?.code === "ETIMEDOUT" || error?.code === "ECONNABORTED") {
+    return { code: "TIMEOUT", message: "Provider নির্ধারিত সময়ে উত্তর দেয়নি।" };
+  }
+  if (error?.code === "ENOTFOUND" || error?.code === "ECONNREFUSED") {
+    return { code: "CONNECTION_ERROR", message: "Provider host-এ সংযোগ করা যায়নি। API URL যাচাই করো।" };
+  }
+  return { code: "TEST_FAILED", message: "সংযোগ পরীক্ষা ব্যর্থ হয়েছে। API URL, Key ও Protocol যাচাই করো।" };
+}
+
+async function probeUniversalAPIProvider(provider, apiKey, categoryId = "") {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 12000);
+  try {
+    let endpoint;
+    const headers = { Accept: "application/json" };
+    if (provider.protocol === "piston-sandbox") {
+      const headers = { Accept: "application/json" };
+      if (apiKey) headers.Authorization = apiKey;
+      const response = await fetch(appendProviderPath(provider.baseURL, "runtimes"), {
+        headers, redirect: "error", signal: AbortSignal.timeout(12000)
+      });
+      if (!response.ok) { const error = new Error("Sandbox runtimes probe failed"); error.status = response.status; throw error; }
+      const runtimes = await response.json();
+      if (!Array.isArray(runtimes) || !runtimes.length) throw new Error("Sandbox returned no runtimes");
+      return { message: "Sandbox connection সফল; " + runtimes.length + " runtime পাওয়া গেছে।" };
+    }
+    if (provider.protocol === "vertex-ai-service-account") {
+      await getVertexAccessToken({ ...provider, encryptedApiKey: encryptProviderApiKey(apiKey) });
+      return { message: "Vertex AI service-account OAuth authentication সফল হয়েছে।" };
+    }
+    if (provider.protocol === "openai-compatible") {
+      const client = new OpenAI({
+        apiKey,
+        baseURL: provider.baseURL,
+        timeout: 12000,
+        maxRetries: 0
+      });
+      await client.models.list();
+      return { message: "Models endpoint সফলভাবে উত্তর দিয়েছে।" };
+    }
+    const base = new URL(provider.baseURL);
+    if (provider.protocol === "gemini-native") {
+      if (categoryId === "video-understanding") {
+        endpoint = buildGeminiVideoModelMetadataURL(provider.baseURL, provider.model, apiKey);
+      } else {
+        if (!base.pathname.replace(/\/$/, "").endsWith("/v1beta")) {
+          base.pathname = base.pathname.replace(/\/$/, "") + "/v1beta";
+        }
+        base.pathname = base.pathname.replace(/\/$/, "") + "/models";
+        base.searchParams.set("key", apiKey);
+        endpoint = base;
+      }
+    } else if (provider.protocol === "anthropic-messages") {
+      if (!base.pathname.replace(/\/$/, "").endsWith("/v1")) {
+        base.pathname = base.pathname.replace(/\/$/, "") + "/v1";
+      }
+      base.pathname = base.pathname.replace(/\/$/, "") + "/models";
+      headers["x-api-key"] = apiKey;
+      headers["anthropic-version"] = "2023-06-01";
+      endpoint = base;
+    } else {
+      const error = new Error("Protocol probe is not supported");
+      error.code = "UNSUPPORTED_PROTOCOL";
+      throw error;
+    }
+    const response = await fetch(endpoint, {
+      method: "GET",
+      headers,
+      redirect: "error",
+      signal: controller.signal
+    });
+    if (!response.ok) {
+      const error = new Error("Provider probe failed");
+      error.status = response.status;
+      throw error;
+    }
+    if (provider.protocol === "gemini-native" && categoryId === "video-understanding") {
+      const metadata = await response.json().catch(() => ({}));
+      const methods = Array.isArray(metadata?.supportedGenerationMethods) ? metadata.supportedGenerationMethods : [];
+      if (!methods.includes("generateContent")) {
+        throw new Error("Gemini model metadata does not advertise generateContent support");
+      }
+      return { message: "Gemini Model metadata সফল; generateContent method সমর্থিত। Video input support বাস্তব sample request-এ আলাদাভাবে যাচাই করতে হবে।" };
+    }
+    return { message: "Provider Models endpoint সফলভাবে উত্তর দিয়েছে।" };
+  } catch (error) {
+    if (error.name === "AbortError") {
+      error.code = "ETIMEDOUT";
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function writeUniversalAPIProviderLog(categoryId, entry) {
+  await db.collection("adminSettings")
+    .doc("apiProviderLogs_" + categoryId)
+    .collection("entries")
+    .add({
+      ...entry,
+      createdAt: admin.firestore.FieldValue.serverTimestamp()
+    });
+}
+
+// Shared OpenAI-compatible capability helpers.
+async function runGeminiGenerate(provider, contents, tools = undefined) {
+  const apiKey = decryptProviderApiKey(provider.encryptedApiKey);
+  const base = versionedProviderBaseURL(provider.baseURL, "v1beta");
+  const model = safeText(provider.model, 120).replace(/^models\//, "");
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 60000);
+  try {
+    const response = await fetch(base + "/models/" + encodeURIComponent(model) + ":generateContent?key=" + encodeURIComponent(apiKey), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      redirect: "error",
+      signal: controller.signal,
+      body: JSON.stringify({
+        contents,
+        ...(tools ? { tools } : {}),
+        generationConfig: { maxOutputTokens: 3000 }
+      })
+    });
+    const payload = await readJsonResponseLimited(response, 2 * 1024 * 1024);
+    if (!response.ok) {
+      const error = new Error("Gemini generateContent request failed");
+      error.status = response.status;
+      throw error;
+    }
+    const answer = safeText(payload?.candidates?.[0]?.content?.parts?.map(part => part.text || "").join("\n"), 24000);
+    if (!answer) throw new Error("Gemini returned an empty response");
+    return { answer, grounding: payload?.candidates?.[0]?.groundingMetadata || null };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+function base64UrlJson(value) {
+  return Buffer.from(JSON.stringify(value)).toString("base64url");
+}
+async function getVertexAccessToken(provider) {
+  const credentials = JSON.parse(decryptProviderApiKey(provider.encryptedApiKey));
+  if (!credentials?.client_email || !credentials?.private_key
+    || !/^https:\/\/oauth2\.googleapis\.com\/token$/.test(credentials?.token_uri || "https://oauth2.googleapis.com/token")) {
+    throw new Error("Vertex provider credential must be a valid Google service-account JSON key");
+  }
+  const now = Math.floor(Date.now() / 1000);
+  const header = base64UrlJson({ alg: "RS256", typ: "JWT" });
+  const claim = base64UrlJson({
+    iss: credentials.client_email,
+    scope: "https://www.googleapis.com/auth/cloud-platform",
+    aud: credentials.token_uri || "https://oauth2.googleapis.com/token",
+    iat: now,
+    exp: now + 3600
+  });
+  const unsigned = header + "." + claim;
+  const signer = crypto.createSign("RSA-SHA256");
+  signer.update(unsigned);
+  signer.end();
+  const assertion = unsigned + "." + signer.sign(credentials.private_key, "base64url");
+  const tokenResponse = await fetch(credentials.token_uri || "https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+      assertion
+    }),
+    signal: AbortSignal.timeout(20000)
+  });
+  const tokenPayload = await tokenResponse.json().catch(() => ({}));
+  if (!tokenResponse.ok || !tokenPayload.access_token) {
+    const error = new Error("Vertex service-account authentication failed");
+    error.status = tokenResponse.status;
+    throw error;
+  }
+  return tokenPayload.access_token;
+}
+function validateVertexEndpoint(value, expectedSuffix) {
+  const endpoint = new URL(value);
+  if (endpoint.protocol !== "https:" || endpoint.username || endpoint.password
+    || !(endpoint.hostname === "aiplatform.googleapis.com" || endpoint.hostname.endsWith("-aiplatform.googleapis.com"))
+    || !endpoint.pathname.endsWith(expectedSuffix)) {
+    throw new Error("Vertex AI provider URL must use a Google aiplatform.googleapis.com endpoint");
+  }
+  return endpoint;
+}
+async function getEnabledVertexProviders(categoryId) {
+  const snap = await db.collection("adminSettings").doc("apiProviders_" + categoryId).get();
+  const config = snap.exists ? snap.data() : {};
+  const providers = Array.isArray(config?.providers) ? config.providers : [];
+  const enabled = providers.filter(p => p?.enabled === true && p?.protocol === "vertex-ai-service-account"
+    && p?.encryptedApiKey && p?.baseURL && p?.model);
+  const primaryId = safeText(config?.primaryProviderId, 64);
+  enabled.sort((a, b) => a.id === primaryId ? -1 : b.id === primaryId ? 1
+    : (Number(a.priority) || 0) - (Number(b.priority) || 0));
+  return enabled;
+}
+
+async function getEnabledAnthropicProviders(categoryId) {
+  const snap = await db.collection("adminSettings").doc("apiProviders_" + categoryId).get();
+  const config = snap.exists ? snap.data() : {};
+  const providers = Array.isArray(config?.providers) ? config.providers : [];
+  const enabled = providers.filter(p => p?.enabled === true && p?.protocol === "anthropic-messages"
+    && p?.encryptedApiKey && p?.baseURL && p?.model);
+  const primaryId = safeText(config?.primaryProviderId, 64);
+  enabled.sort((a, b) => a.id === primaryId ? -1 : b.id === primaryId ? 1
+    : (Number(a.priority) || 0) - (Number(b.priority) || 0));
+  return enabled;
+}
+function versionedProviderBaseURL(value, version) {
+  const url = new URL(safeText(value, 500));
+  const segments = url.pathname.split("/").filter(Boolean);
+  if (segments[segments.length - 1] !== version) {
+    url.pathname = url.pathname.replace(/\/+$/, "") + "/" + version;
+  }
+  return url.toString().replace(/\/$/, "");
+}
+
+async function runAnthropicMessage(provider, content, maxTokens = 3000) {
+  const apiKey = decryptProviderApiKey(provider.encryptedApiKey);
+  const base = versionedProviderBaseURL(provider.baseURL, "v1");
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 45000);
+  try {
+    const response = await fetch(base + "/messages", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-api-key": apiKey,
+        "anthropic-version": "2023-06-01"
+      },
+      signal: controller.signal,
+      body: JSON.stringify({ model: provider.model, max_tokens: maxTokens, messages: [{ role: "user", content }] })
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) { const error = new Error("Anthropic Messages request failed"); error.status = response.status; throw error; }
+    return safeText(payload?.content?.filter(item => item.type === "text").map(item => item.text).join("\n"), 24000);
+  } finally { clearTimeout(timeout); }
+}
+
+async function getEnabledCodeProviders() {
+  const snap = await db.collection("adminSettings").doc("apiProviders_code-execution").get();
+  const config = snap.exists ? snap.data() : {};
+  const providers = Array.isArray(config?.providers) ? config.providers : [];
+  const enabled = providers.filter(p => p?.enabled === true && p?.protocol === "piston-sandbox" && p?.baseURL);
+  const primaryId = safeText(config?.primaryProviderId, 64);
+  enabled.sort((a, b) => a.id === primaryId ? -1 : b.id === primaryId ? 1
+    : (Number(a.priority) || 0) - (Number(b.priority) || 0));
+  return enabled;
+}
+
+async function getEnabledGeminiProviders(categoryId) {
+  const snap = await db.collection("adminSettings").doc("apiProviders_" + categoryId).get();
+  const config = snap.exists ? snap.data() : {};
+  const providers = Array.isArray(config?.providers) ? config.providers : [];
+  const enabled = providers.filter(p => p?.enabled === true && p?.protocol === "gemini-native"
+    && p?.encryptedApiKey && p?.baseURL && p?.model);
+  const primaryId = safeText(config?.primaryProviderId, 64);
+  enabled.sort((a, b) => a.id === primaryId ? -1 : b.id === primaryId ? 1
+    : (Number(a.priority) || 0) - (Number(b.priority) || 0));
+  return enabled;
+}
+
+async function getEnabledVisionProviders(categoryId) {
+  const snap = await db.collection("adminSettings").doc("apiProviders_" + categoryId).get();
+  const config = snap.exists ? snap.data() : {};
+  const providers = Array.isArray(config?.providers) ? config.providers : [];
+  const enabled = providers.filter(p => p?.enabled === true
+    && ["openai-compatible", "gemini-native", "anthropic-messages"].includes(p?.protocol)
+    && p?.encryptedApiKey && p?.baseURL && p?.model);
+  const primaryId = safeText(config?.primaryProviderId, 64);
+  enabled.sort((a, b) => a.id === primaryId ? -1 : b.id === primaryId ? 1
+    : (Number(a.priority) || 0) - (Number(b.priority) || 0));
+  return enabled;
+}
+async function runVisionProvider(provider, image, prompt) {
+  const apiKey = decryptProviderApiKey(provider.encryptedApiKey);
+  if (provider.protocol === "openai-compatible") {
+    const client = new OpenAI({ apiKey, baseURL: provider.baseURL, timeout: 30000, maxRetries: 0 });
+    const completion = await client.chat.completions.create({
+      model: provider.model,
+      messages: [{ role: "user", content: [
+        { type: "text", text: prompt },
+        { type: "image_url", image_url: { url: image.dataURL } }
+      ] }],
+      max_tokens: 1200
+    });
+    return extractOpenAIVisionText(completion);
+  }
+  if (provider.protocol === "gemini-native") {
+    const base = versionedProviderBaseURL(provider.baseURL, "v1beta");
+    const model = safeText(provider.model, 120).replace(/^models\//, "");
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 30000);
+    try {
+      const response = await fetch(base + "/models/" + encodeURIComponent(model) + ":generateContent?key=" + encodeURIComponent(apiKey), {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        redirect: "error", signal: controller.signal,
+        body: JSON.stringify({ contents: [{ role: "user", parts: [
+          { text: prompt }, { inlineData: { mimeType: image.mimeType, data: image.base64 } }
+        ] }], generationConfig: { maxOutputTokens: 1200 } })
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) { const error = new Error("Gemini Vision request failed"); error.status = response.status; throw error; }
+      return extractGeminiVisionText(payload);
+    } finally { clearTimeout(timeout); }
+  }
+  if (provider.protocol === "anthropic-messages") {
+    return runAnthropicMessage(provider, [
+      { type: "text", text: prompt },
+      { type: "image", source: { type: "base64", media_type: image.mimeType, data: image.base64 } }
+    ], 1200);
+  }
+  throw new Error("Vision protocol is not supported");
+}
+
+async function getEnabledOpenAIProviders(categoryId) {
+  const snap = await db.collection("adminSettings").doc("apiProviders_" + categoryId).get();
+  const config = snap.exists ? snap.data() : {};
+  const providers = Array.isArray(config?.providers) ? config.providers : [];
+  const enabled = providers.filter(p => p?.enabled === true
+    && p?.protocol === "openai-compatible" && p?.encryptedApiKey && p?.baseURL && p?.model);
+  const primaryId = safeText(config?.primaryProviderId, 64);
+  enabled.sort((a, b) => a.id === primaryId ? -1 : b.id === primaryId ? 1
+    : (Number(a.priority) || 0) - (Number(b.priority) || 0));
+  return enabled;
+}
+function validBase64Payload(value, maxBytes = 8 * 1024 * 1024) {
+  if (typeof value !== "string") return null;
+  const match = value.match(/^data:([\w.+-]+\/[\w.+-]+);base64,([A-Za-z0-9+/]+={0,2})$/);
+  if (!match) return null;
+  const buffer = Buffer.from(match[2], "base64");
+  if (!buffer.length || buffer.length > maxBytes
+    || buffer.toString("base64").replace(/=+$/, "") !== match[2].replace(/=+$/, "")) return null;
+  return { mimeType: match[1].toLowerCase(), buffer };
+}
+function parsePdfDocumentData(value, maxBytes = 1024 * 1024) {
+  return parsePdfDocumentDataStrict(value, maxBytes);
+}
+
+async function logCapability(categoryId, provider, result, code, message, durationMs, uid, status = null) {
+  try {
+    await writeUniversalAPIProviderLog(categoryId, {
+      providerId: provider.id, providerName: safeText(provider.name, 80),
+      result, code, message, durationMs, testedBy: uid, status
+    });
+  } catch (error) {
+    console.error("Capability log write failed:", categoryId, error.message);
+  }
+}
+
+// IMAGE GENERATION: OpenAI-compatible and Gemini-native image providers.
+app.post("/api/images/generate", requireUser, requireEnabledAPICategory("image-generation"), async (req, res) => {
+  const startedAt = Date.now();
+  if (!firebaseReady) return sendError(res, 503, "Image Generation database প্রস্তুত নয়।");
+  try {
+    const prompt = safeText(req.body?.prompt, 3000);
+    if (!prompt) return sendError(res, 400, "ছবি তৈরির জন্য একটি Prompt দিতে হবে।");
+    const allowedSizes = new Set(["1024x1024", "1024x1536", "1536x1024"]);
+    const size = allowedSizes.has(req.body?.size) ? req.body.size : "1024x1024";
+    const quota = await reserveMessage(req.user.uid, req.isAnonymous);
+    if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
+
+    const configSnap = await db.collection("adminSettings").doc("apiProviders_image-generation").get();
+    const config = configSnap.exists ? configSnap.data() : {};
+    const configured = Array.isArray(config?.providers) ? config.providers : [];
+    const enabled = configured.filter(provider => provider?.enabled === true
+      && ["openai-compatible", "gemini-native"].includes(provider?.protocol)
+      && provider?.encryptedApiKey && provider?.baseURL && provider?.model);
+    const primaryId = safeText(config?.primaryProviderId, 64);
+    enabled.sort((a, b) => a.id === primaryId ? -1 : b.id === primaryId ? 1
+      : (Number(a.priority) || 0) - (Number(b.priority) || 0));
+    if (!enabled.length) return sendError(res, 503, "Image Generation-এর জন্য OpenAI-compatible অথবা Gemini Native Image Provider চালু ও সংরক্ষণ করা হয়নি।");
+
+    let lastError = null;
+    for (const provider of enabled) {
+      const providerStartedAt = Date.now();
+      try {
+        let imageResult;
+        if (provider.protocol === "gemini-native") {
+          const apiKey = decryptProviderApiKey(provider.encryptedApiKey);
+          const base = versionedProviderBaseURL(provider.baseURL, "v1beta");
+          const model = safeText(provider.model, 120).replace(/^models\//, "");
+          const controller = new AbortController();
+          const timeout = setTimeout(() => controller.abort(), 90000);
+          try {
+            const response = await fetch(base + "/models/" + encodeURIComponent(model) + ":generateContent?key=" + encodeURIComponent(apiKey), {
+              method: "POST", headers: { "Content-Type": "application/json" },
+              redirect: "error", signal: controller.signal,
+              body: JSON.stringify({
+                contents: [{ role: "user", parts: [{ text: prompt }] }],
+                generationConfig: { responseModalities: ["TEXT", "IMAGE"] }
+              })
+            });
+            const payload = await response.json().catch(() => ({}));
+            if (!response.ok) { const error = new Error("Gemini image generation request failed"); error.status = response.status; throw error; }
+            imageResult = extractGeminiImageResult(payload);
+          } finally { clearTimeout(timeout); }
+        } else {
+          const client = new OpenAI({
+            apiKey: decryptProviderApiKey(provider.encryptedApiKey),
+            baseURL: provider.baseURL, timeout: 90000, maxRetries: 0
+          });
+          const result = await client.images.generate({ model: provider.model, prompt, size, n: 1 });
+          imageResult = extractOpenAIImageResult(result);
+        }
+        await logCapability("image-generation", provider, "success", "IMAGE_GENERATION_OK",
+          "Image generated.", Date.now() - providerStartedAt, req.user.uid);
+        res.set("Cache-Control", "no-store");
+        return res.json({
+          ok: true, image: imageResult.image, format: imageResult.format,
+          mimeType: imageResult.mimeType, revisedPrompt: imageResult.revisedPrompt || null,
+          provider: safeText(provider.name, 80), quota, durationMs: Date.now() - startedAt
+        });
+      } catch (error) {
+        lastError = error;
+        const safeError = safeProviderTestError(error);
+        await logCapability("image-generation", provider, "error", safeError.code, safeError.message,
+          Date.now() - providerStartedAt, req.user.uid, Number(error?.status || error?.response?.status || 0) || null);
+      }
+    }
+    const safeError = safeProviderTestError(lastError || new Error("No image provider responded"));
+    console.error("Image generation failed for all configured providers:", safeError.code);
+    return res.status(502).json({
+      ok: false, code: safeError.code,
+      error: "ছবি তৈরি করা যায়নি। Provider Settings ও API Model যাচাই করে আবার চেষ্টা করো।",
+      durationMs: Date.now() - startedAt
+    });
+  } catch (error) {
+    console.error("Image generation request failed:", error.message);
+    return sendError(res, 500, "ছবি তৈরি করা যায়নি। কিছুক্ষণ পর আবার চেষ্টা করো।");
+  }
+});
+
+// SPEECH-TO-TEXT: OpenAI-compatible transcription providers.
+app.post("/api/audio/transcribe", requireUser, requireEnabledAPICategory("speech-to-text"), async (req, res) => {
+  const startedAt = Date.now();
+  if (!firebaseReady) return sendError(res, 503, "Speech-to-Text database প্রস্তুত নয়।");
+  try {
+    const audio = parseAudioTranscriptionData(req.body?.audioData, 8 * 1024 * 1024);
+    if (!audio) return sendError(res, 400, "সঠিক MP3, WAV, M4A, WEBM, OGG অথবা FLAC Audio Data URL দিতে হবে (সর্বোচ্চ ৮ MB)।");
+    const quota = await reserveMessage(req.user.uid, req.isAnonymous);
+    if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
+    const providers = await getEnabledOpenAIProviders("speech-to-text");
+    if (!providers.length) return sendError(res, 503, "Speech-to-Text-এর OpenAI-compatible Provider চালু নেই।");
+    let lastError;
+    for (const provider of providers) {
+      const t = Date.now();
+      try {
+        const client = new OpenAI({ apiKey: decryptProviderApiKey(provider.encryptedApiKey), baseURL: provider.baseURL, timeout: 60000, maxRetries: 0 });
+        const file = await toFile(audio.buffer, "audio." + audio.extension, { type: audio.mimeType });
+        const result = await client.audio.transcriptions.create({ file, model: provider.model, ...(safeText(req.body?.language, 12) ? { language: safeText(req.body.language, 12) } : {}) });
+        const transcript = extractTranscriptionText(result?.text);
+        if (!transcript) throw new Error("Empty transcription result");
+        await logCapability("speech-to-text", provider, "success", "TRANSCRIPTION_OK", "Audio transcribed.", Date.now() - t, req.user.uid);
+        res.set("Cache-Control", "no-store");
+        return res.json({ ok: true, text: transcript, provider: safeText(provider.name, 80), quota, durationMs: Date.now() - startedAt });
+      } catch (error) {
+        lastError = error;
+        const safe = safeProviderTestError(error);
+        await logCapability("speech-to-text", provider, "error", safe.code, safe.message, Date.now() - t, req.user.uid, Number(error?.status || 0) || null);
+      }
+    }
+    const safe = safeProviderTestError(lastError || new Error("No transcription provider"));
+    return res.status(502).json({ ok: false, code: safe.code, error: "অডিও থেকে লেখা তৈরি করা যায়নি। Provider Model ও API permissions যাচাই করো।" });
+  } catch (error) {
+    console.error("Speech-to-Text failed:", error.message);
+    return sendError(res, 500, "অডিও থেকে লেখা তৈরি করা যায়নি।");
+  }
+});
+
+// TEXT-TO-SPEECH: returns generated audio as a data URL.
+app.post("/api/audio/speak", requireUser, requireEnabledAPICategory("text-to-speech"), async (req, res) => {
+  const startedAt = Date.now();
+  if (!firebaseReady) return sendError(res, 503, "Text-to-Speech database প্রস্তুত নয়।");
+  try {
+    const input = safeText(req.body?.text, 4000);
+    if (!input) return sendError(res, 400, "কণ্ঠে রূপান্তরের জন্য Text দিতে হবে।");
+    const quota = await reserveMessage(req.user.uid, req.isAnonymous);
+    if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
+    const providers = await getEnabledOpenAIProviders("text-to-speech");
+    if (!providers.length) return sendError(res, 503, "Text-to-Speech-এর OpenAI-compatible Provider চালু নেই।");
+    let lastError;
+    for (const provider of providers) {
+      const t = Date.now();
+      try {
+        const client = new OpenAI({ apiKey: decryptProviderApiKey(provider.encryptedApiKey), baseURL: provider.baseURL, timeout: 60000, maxRetries: 0 });
+        const format = ["mp3", "wav", "opus", "aac", "flac"].includes(req.body?.format) ? req.body.format : "mp3";
+        const requestedVoice = typeof req.body?.voice === "string" && /^[A-Za-z0-9_-]{1,40}$/.test(req.body.voice)
+          ? req.body.voice : "alloy";
+        const speech = await client.audio.speech.create({
+          model: provider.model, voice: requestedVoice, input, response_format: format
+        });
+        const bytes = await readSpeechOutputBytes(speech, format, 12 * 1024 * 1024);
+        await logCapability("text-to-speech", provider, "success", "SPEECH_OK", "Speech generated.", Date.now() - t, req.user.uid);
+        res.set("Cache-Control", "no-store");
+        return res.json({ ok: true, audioData: "data:" + ({ mp3: "audio/mpeg", wav: "audio/wav", opus: "audio/ogg", aac: "audio/aac", flac: "audio/flac" }[format]) + ";base64," + bytes.toString("base64"), format, provider: safeText(provider.name, 80), quota, durationMs: Date.now() - startedAt });
+      } catch (error) {
+        lastError = error;
+        const safe = safeProviderTestError(error);
+        await logCapability("text-to-speech", provider, "error", safe.code, safe.message, Date.now() - t, req.user.uid, Number(error?.status || 0) || null);
+      }
+    }
+    const safe = safeProviderTestError(lastError || new Error("No speech provider"));
+    return res.status(502).json({ ok: false, code: safe.code, error: "কণ্ঠ তৈরি করা যায়নি। Provider Model ও API permissions যাচাই করো।" });
+  } catch (error) {
+    console.error("Text-to-Speech failed:", error.message);
+    return sendError(res, 500, "কণ্ঠ তৈরি করা যায়নি।");
+  }
+});
+
+// TEXT CAPABILITIES: translation, embeddings and moderation.
+app.post("/api/capabilities/:categoryId/execute", requireUser, requireEnabledAPICategory(req => req.params.categoryId), async (req, res) => {
+  const startedAt = Date.now();
+  const categoryId = safeText(req.params.categoryId, 64);
+  const supported = new Set(["translation", "embeddings-vector", "moderation"]);
+  if (!supported.has(categoryId)) return sendError(res, 404, "এই Category-র Execution Adapter এখনো চালু নয়।");
+  if (!firebaseReady) return sendError(res, 503, "Capability database প্রস্তুত নয়।");
+  try {
+    const input = categoryId === "translation" ? normalizeTranslationInput(req.body?.text) : categoryId === "embeddings-vector" ? normalizeEmbeddingInput(req.body?.input ?? req.body?.text) : normalizeModerationInput(req.body?.input ?? req.body?.text);
+    if (!input) return sendError(res, 400, "Text দিতে হবে।");
+    const quota = await reserveMessage(req.user.uid, req.isAnonymous);
+    if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
+    const providers = await getEnabledOpenAIProviders(categoryId);
+    const customSnap = await db.collection("adminSettings").doc("apiProviders_" + categoryId).get();
+    const customConfig = customSnap.exists ? customSnap.data() : {};
+    const customProviders = (Array.isArray(customConfig?.providers) ? customConfig.providers : [])
+      .filter(provider => provider?.enabled === true && provider?.protocol === "custom-rest"
+        && provider?.encryptedApiKey && provider?.baseURL && provider?.model)
+      .sort((a, b) => a.id === customConfig?.primaryProviderId ? -1 : b.id === customConfig?.primaryProviderId ? 1
+        : (Number(a.priority) || 0) - (Number(b.priority) || 0));
+    const allProviders = [...providers, ...customProviders].sort((a, b) =>
+      a.id === customConfig?.primaryProviderId ? -1 : b.id === customConfig?.primaryProviderId ? 1
+        : (Number(a.priority) || 0) - (Number(b.priority) || 0));
+    if (!allProviders.length) return sendError(res, 503, "এই Category-র কোনো কার্যকর Provider চালু নেই।");
+    let lastError;
+    for (const provider of allProviders) {
+      const t = Date.now();
+      try {
+        let output;
+        if (provider.protocol === "custom-rest") {
+          const allowedHosts = normalizeAllowedHosts(process.env.CUSTOM_REST_ALLOWED_HOSTS);
+          const endpoint = validateCustomRestURL(provider.baseURL, allowedHosts);
+          const requestBody = {
+            model: provider.model, input, text: input, prompt: input, category: categoryId,
+            ...(categoryId === "translation" ? { targetLanguage: normalizeTranslationTarget(req.body?.targetLanguage) } : {})
+          };
+          const response = await requestCustomRest({
+            endpoint,
+            apiKey: decryptProviderApiKey(provider.encryptedApiKey),
+            body: requestBody,
+            allowedHosts
+          });
+          output = extractCustomRestResult(response, categoryId);
+        } else {
+          const client = new OpenAI({ apiKey: decryptProviderApiKey(provider.encryptedApiKey), baseURL: provider.baseURL, timeout: 45000, maxRetries: 0 });
+          if (categoryId === "translation") {
+          const target = safeText(req.body?.targetLanguage, 40) || "Bengali";
+          const completion = await client.chat.completions.create({
+            model: provider.model,
+            messages: [
+              { role: "system", content: buildTranslationPrompt(target) },
+              { role: "user", content: input }
+            ],
+            max_tokens: 3000
+          });
+          output = extractTranslationText(completion);
+        } else if (categoryId === "embeddings-vector") {
+          const result = await client.embeddings.create({ model: provider.model, input });
+          output = extractEmbeddingResult(result, Array.isArray(input) ? input.length : 1);
+        } else {
+          const result = await client.moderations.create({ model: provider.model, input });
+          output = extractModerationResult(result, Array.isArray(input) ? input.length : 1);
+          }
+        }
+        if (categoryId === "translation") output = extractTranslationText(output);
+        if (!output || (typeof output === "string" && !output.trim())) throw new Error("Empty capability response");
+        await logCapability(categoryId, provider, "success", categoryId.toUpperCase().replace(/-/g, "_") + "_OK", "Capability executed.", Date.now() - t, req.user.uid);
+        res.set("Cache-Control", "no-store");
+        return res.json({ ok: true, result: output, provider: safeText(provider.name, 80), quota, durationMs: Date.now() - startedAt });
+      } catch (error) {
+        lastError = error;
+        const safe = safeProviderTestError(error);
+        await logCapability(categoryId, provider, "error", safe.code, safe.message, Date.now() - t, req.user.uid, Number(error?.status || 0) || null);
+      }
+    }
+    const safe = safeProviderTestError(lastError || new Error("No capability provider"));
+    return res.status(502).json({ ok: false, code: safe.code, error: "Capability request সম্পন্ন হয়নি। Provider Model ও API permissions যাচাই করো।" });
+  } catch (error) {
+    console.error("Capability execution failed:", categoryId, error.message);
+    return sendError(res, 500, "Capability request সম্পন্ন করা যায়নি।");
+  }
+});
+
+// GEMINI OMNI VIDEO GENERATION and LYRIA MUSIC GENERATION via Interactions API.
+
+// SANDBOXED CODE EXECUTION via an owner-configured Piston-compatible runner.
+app.get("/api/code/runtimes", requireUser, requireEnabledAPICategory("code-execution"), async (req, res) => {
+  if (!firebaseReady) return sendError(res, 503, "Code Execution database প্রস্তুত নয়।");
+  try {
+    const providers = await getEnabledCodeProviders();
+    if (!providers.length) return sendError(res, 503, "Code Execution-এর Sandbox Provider চালু নেই।");
+    for (const provider of providers) {
+      try {
+        const headers = { Accept: "application/json" };
+        if (provider.encryptedApiKey) headers.Authorization = decryptProviderApiKey(provider.encryptedApiKey);
+        const response = await fetch(appendProviderPath(provider.baseURL, "runtimes"), {
+          headers, redirect: "error", signal: AbortSignal.timeout(12000)
+        });
+        const runtimes = await response.json().catch(() => []);
+        if (!response.ok || !Array.isArray(runtimes)) continue;
+        res.set("Cache-Control", "no-store");
+        return res.json({ ok: true, runtimes: runtimes.slice(0, 300).map(item => ({
+          language: safeText(item.language, 40), version: safeText(item.version, 40),
+          aliases: Array.isArray(item.aliases) ? item.aliases.slice(0, 10).map(v => safeText(v, 40)) : []
+        })), provider: safeText(provider.name, 80) });
+      } catch (error) {
+        console.error("Code runtime list failed:", safeText(error.message, 120));
+      }
+    }
+    return sendError(res, 502, "Sandbox থেকে Runtime তালিকা পাওয়া যায়নি। Provider URL ও API Key যাচাই করো।");
+  } catch (error) {
+    console.error("Code runtime list error:", error.message);
+    return sendError(res, 500, "Runtime তালিকা লোড করা যায়নি।");
+  }
+});
+
+app.post("/api/code/execute", requireUser, requireEnabledAPICategory("code-execution"), async (req, res) => {
+  const startedAt = Date.now();
+  if (!firebaseReady) return sendError(res, 503, "Code Execution database প্রস্তুত নয়।");
+  try {
+    let executionRequest;
+    try {
+      executionRequest = normalizeCodeExecutionRequest(req.body);
+    } catch {
+      return sendError(res, 400, "Programming Language, Runtime, Code, Standard Input অথবা Arguments সঠিক নয়।");
+    }
+    const { language, version, code, stdin, args } = executionRequest;
+    const quota = await reserveMessage(req.user.uid, req.isAnonymous);
+    if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
+    const providers = await getEnabledCodeProviders();
+    if (!providers.length) return sendError(res, 503, "Code Execution-এর Sandbox Provider চালু নেই।");
+    let lastError;
+    for (const provider of providers) {
+      const t = Date.now();
+      try {
+        const base = new URL(provider.baseURL);
+        if (base.protocol !== "https:" || base.username || base.password || base.search || base.hash) {
+          throw new Error("Sandbox provider URL must be HTTPS without credentials or query parameters");
+        }
+        const headers = { "Content-Type": "application/json", Accept: "application/json" };
+        if (provider.encryptedApiKey) headers.Authorization = decryptProviderApiKey(provider.encryptedApiKey);
+        const response = await fetch(appendProviderPath(base.toString(), "execute"), {
+          method: "POST", headers, redirect: "error", signal: AbortSignal.timeout(18000),
+          body: JSON.stringify({
+            language, version, files: [{ name: "main", content: code }],
+            stdin, args, compile_timeout: 10000, run_timeout: 3000
+          })
+        });
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok) { const error = new Error("Sandbox execution request failed"); error.status = response.status; throw error; }
+        const output = extractCodeExecutionResult(result, executionRequest);
+        await logCapability("code-execution", provider, "success", "CODE_EXECUTED", "Sandbox execution completed.", Date.now() - t, req.user.uid);
+        res.set("Cache-Control", "no-store");
+        return res.json({ ok: true, result: output, provider: safeText(provider.name, 80), quota, durationMs: Date.now() - startedAt });
+      } catch (error) {
+        lastError = error;
+        const safe = safeProviderTestError(error);
+        await logCapability("code-execution", provider, "error", safe.code, safe.message, Date.now() - t, req.user.uid, Number(error?.status || 0) || null);
+      }
+    }
+    const safe = safeProviderTestError(lastError || new Error("No code sandbox provider"));
+    return res.status(502).json({ ok: false, code: safe.code, error: "Code Sandbox-এ execution সম্পন্ন হয়নি। Provider URL, API Key ও Runtime যাচাই করো।" });
+  } catch (error) {
+    console.error("Code execution failed:", error.message);
+    return sendError(res, 500, "Code execution সম্পন্ন করা যায়নি।");
+  }
+});
+
+// REAL-TIME VOICE: issue a short-lived client secret; the permanent API key never leaves the server.
+app.post("/api/voice/session", requireUser, requireEnabledAPICategory("realtime-voice"), async (req, res) => {
+  const startedAt = Date.now();
+  if (!firebaseReady) return sendError(res, 503, "Real-time Voice database প্রস্তুত নয়।");
+  try {
+    const providers = await getEnabledOpenAIProviders("realtime-voice");
+    if (!providers.length) return sendError(res, 503, "Real-time Voice-এর OpenAI Realtime Provider চালু নেই।");
+    const requestConfig = buildRealtimeClientSecretRequest({
+      voice: req.body?.voice,
+      instructions: req.body?.instructions
+    });
+    const quota = await reserveMessage(req.user.uid, req.isAnonymous);
+    if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
+    let lastError;
+    for (const provider of providers) {
+      const t = Date.now();
+      try {
+        const url = buildRealtimeClientSecretURL(provider.baseURL);
+        if (!/^[A-Za-z0-9._:-]{1,120}$/.test(String(provider.model || ""))) {
+          throw new Error("Configured Realtime model name is invalid");
+        }
+        const apiKey = decryptProviderApiKey(provider.encryptedApiKey);
+        const response = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer " + apiKey },
+          body: JSON.stringify({
+            session: {
+              type: "realtime",
+              model: provider.model,
+              audio: { output: { voice: requestConfig.voice } },
+              instructions: requestConfig.instructions
+            }
+          }),
+          redirect: "error",
+          signal: AbortSignal.timeout(15000)
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          const error = new Error("Realtime client secret creation failed");
+          error.status = response.status;
+          throw error;
+        }
+        const secret = extractRealtimeClientSecret(payload);
+        await logCapability("realtime-voice", provider, "success", "REALTIME_SESSION_CREATED", "Ephemeral voice session created.", Date.now() - t, req.user.uid);
+        res.set("Cache-Control", "no-store, max-age=0");
+        res.set("Pragma", "no-cache");
+        return res.json({
+          ok: true,
+          clientSecret: secret.value,
+          expiresAt: secret.expiresAt,
+          model: safeText(provider.model, 120),
+          provider: safeText(provider.name, 80),
+          quota,
+          durationMs: Date.now() - startedAt
+        });
+      } catch (error) {
+        lastError = error;
+        const safe = safeProviderTestError(error);
+        await logCapability("realtime-voice", provider, "error", safe.code, safe.message, Date.now() - t, req.user.uid, Number(error?.status || 0) || null);
+      }
+    }
+    const safe = safeProviderTestError(lastError || new Error("No realtime provider"));
+    return res.status(502).json({ ok: false, code: safe.code, error: "Real-time Voice session তৈরি হয়নি। Official OpenAI Realtime model access ও API permissions যাচাই করো।" });
+  } catch (error) {
+    console.error("Realtime voice session failed:", error.message);
+    return sendError(res, 500, "Real-time Voice session তৈরি করা যায়নি।");
+  }
+});
+
+// GEMINI OMNI INTERACTIONS API (inline video) and VERTEX LYRIA 2 MUSIC GENERATION.
+app.post("/api/video/generate", requireUser, requireEnabledAPICategory("video-generation"), async (req, res) => {
+  const startedAt = Date.now();
+  if (!firebaseReady) return sendError(res, 503, "Video Generation database প্রস্তুত নয়।");
+  try {
+    const prompt = safeText(req.body?.prompt, 3000);
+    if (!prompt) return sendError(res, 400, "ভিডিও তৈরির জন্য Prompt দিতে হবে।");
+    const aspectRatio = ["9:16", "16:9"].includes(req.body?.aspectRatio) ? req.body.aspectRatio : "16:9";
+    const durationSeconds = [4, 6, 8].includes(Number(req.body?.durationSeconds)) ? Number(req.body.durationSeconds) : 8;
+    const sampleCount = Math.min(4, Math.max(1, Number.isInteger(Number(req.body?.sampleCount)) ? Number(req.body.sampleCount) : 1));
+    const storageUri = normalizeGcsPrefix(process.env.VERTEX_VIDEO_STORAGE_URI);
+    const providers = (await getEnabledVertexProviders("video-generation")).filter(provider =>
+      ["veo-3.1-generate-001", "veo-3.1-fast-generate-001"].includes(provider.model)
+      && new URL(provider.baseURL).pathname.endsWith("/models"));
+    if (!providers.length) return sendError(res, 503, "Video Generation-এর Vertex AI Service Account Provider চালু নেই।");
+    const quota = await reserveMessage(req.user.uid, req.isAnonymous);
+    if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
+    let lastError;
+    for (const provider of providers) {
+      const t = Date.now();
+      try {
+        const endpoint = validateVertexEndpoint(provider.baseURL, "/models");
+        const token = await getVertexAccessToken(provider);
+        const modelEndpoint = new URL(endpoint.origin + endpoint.pathname.replace(/\/$/, "") + "/" + encodeURIComponent(provider.model) + ":predictLongRunning");
+        const response = await fetch(modelEndpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
+          body: JSON.stringify({
+            instances: [{ prompt }],
+            parameters: {
+              aspectRatio, durationSeconds, sampleCount,
+              ...(storageUri ? { storageUri } : {})
+            }
+          }),
+          signal: AbortSignal.timeout(240000)
+        });
+        const payload = await readJsonResponseLimited(response, 1024 * 1024);
+        if (!response.ok) { const error = new Error("Vertex video generation failed"); error.status = response.status; throw error; }
+        const operationName = safeText(payload?.name, 1200);
+        if (!isValidVeoOperationName(operationName, endpoint.pathname, provider.model)) throw new Error("Veo returned an invalid operation name");
+        const operationRef = db.collection("videoOperations").doc(videoOperationDocId(operationName));
+        await operationRef.create({
+          uid: req.user.uid, providerId: provider.id, model: provider.model, operationName, status: "queued",
+          createdAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp()
+        });
+        await logCapability("video-generation", provider, "success", "VEO_VIDEO_QUEUED", "Veo video generation queued.", Date.now() - t, req.user.uid);
+        res.set("Cache-Control", "no-store");
+        return res.status(202).json({ ok: true, status: "queued", operationName, provider: safeText(provider.name, 80), quota });
+      } catch (error) {
+        lastError = error;
+        const safe = safeProviderTestError(error);
+        await logCapability("video-generation", provider, "error", safe.code, safe.message, Date.now() - t, req.user.uid, Number(error?.status || 0) || null);
+      }
+    }
+    const safe = safeProviderTestError(lastError || new Error("No Vertex video provider"));
+    return res.status(502).json({ ok: false, code: safe.code, error: "ভিডিও তৈরি করা যায়নি। Vertex AI project, service-account permissions ও Veo model access যাচাই করো।" });
+  } catch (error) {
+    console.error("Veo video generation failed:", error.message);
+    return sendError(res, 500, "ভিডিও তৈরি করা যায়নি।");
+  }
+});
+
+app.post("/api/video/status", requireUser, requireEnabledAPICategory("video-generation"), async (req, res) => {
+  if (!firebaseReady) return sendError(res, 503, "Video Generation database প্রস্তুত নয়।");
+  try {
+    const operationName = safeText(req.body?.operationName, 1200);
+    if (!operationName) return sendError(res, 400, "Operation Name দিতে হবে।");
+    const operationRef = db.collection("videoOperations").doc(videoOperationDocId(operationName));
+    const operationSnap = await operationRef.get();
+    if (!operationSnap.exists || operationSnap.data()?.uid !== req.user.uid) return sendError(res, 404, "এই Video Operation পাওয়া যায়নি।");
+    const operationData = operationSnap.data();
+    if (operationData.status === "failed") return res.json({ ok: true, status: "failed", operationName });
+    const providers = await getEnabledVertexProviders("video-generation");
+    const provider = providers.find(item => item.id === operationData.providerId && item.model === operationData.model);
+    if (!provider) return sendError(res, 503, "এই Video Operation-এর Provider বর্তমানে চালু নেই।");
+    const endpoint = validateVertexEndpoint(provider.baseURL, "/models");
+    if (!isValidVeoOperationName(operationName, endpoint.pathname, provider.model)) return sendError(res, 400, "Operation Name সঠিক নয়।");
+      const token = await getVertexAccessToken(provider);
+      const pollEndpoint = new URL(endpoint.origin + endpoint.pathname.replace(/\/$/, "") + "/" + encodeURIComponent(provider.model) + ":fetchPredictOperation");
+      const response = await fetch(pollEndpoint, {
+        method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
+        body: JSON.stringify({ operationName }), redirect: "error", signal: AbortSignal.timeout(45000)
+      });
+      const payload = await readJsonResponseLimited(response, 24 * 1024 * 1024);
+      if (!response.ok) { const error = new Error("Veo operation polling failed"); error.status = response.status; throw error; }
+      if (payload?.error) {
+        await operationRef.set({ status: "failed", updatedAt: admin.firestore.FieldValue.serverTimestamp() }, { merge: true });
+        return res.status(502).json({ ok: false, status: "failed", error: "ভিডিও তৈরি করতে Provider সমস্যা জানিয়েছে।" });
+      }
+      if (payload?.done !== true) {
+        await operationRef.set({ status: "running", lastPolledAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp() }, { merge: true });
+        res.set("Cache-Control", "no-store");
+        return res.json({ ok: true, status: "running", operationName });
+      }
+      const video = extractVeoVideoResult(payload);
+      const result = { ok: true, status: "completed", mimeType: video.mimeType, operationName };
+      if (video.videoData) result.videoData = video.videoData;
+      if (video.videoUri) result.videoUri = video.videoUri;
+      await operationRef.set({
+        status: "completed", videoUri: video.videoUri || null, mimeType: video.mimeType,
+        completedAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp()
+      }, { merge: true });
+      await logCapability("video-generation", provider, "success", "VEO_VIDEO_COMPLETED", "Veo video generation completed.", 0, req.user.uid);
+      res.set("Cache-Control", "no-store");
+      return res.json(result);
+  } catch (error) {
+    const safe = safeProviderTestError(error);
+    return res.status(Number(error?.status) || 502).json({ ok: false, code: safe.code, error: "ভিডিওর অবস্থা বা ফলাফল আনা যায়নি। Provider credentials ও Operation যাচাই করো।" });
+  }
+});
+
+app.post("/api/video/download", requireUser, requireEnabledAPICategory("video-generation"), async (req, res) => {
+  if (!firebaseReady) return sendError(res, 503, "Video Generation database প্রস্তুত নয়।");
+  try {
+    const operationName = safeText(req.body?.operationName, 1200);
+    const gcsUri = safeText(req.body?.videoUri, 2000);
+    const configured = normalizeGcsPrefix(process.env.VERTEX_VIDEO_STORAGE_URI);
+    if (!configured) return sendError(res, 503, "ভিডিও Cloud Storage Download চালু করতে Render-এ সঠিক VERTEX_VIDEO_STORAGE_URI সেট করতে হবে।");
+    if (!operationName || !gcsUri) return sendError(res, 400, "Operation Name ও Video URI দিতে হবে।");
+    const operationRef = db.collection("videoOperations").doc(videoOperationDocId(operationName));
+    const operationSnap = await operationRef.get();
+    const operationData = operationSnap.exists ? operationSnap.data() : null;
+    if (!operationData || operationData.uid !== req.user.uid || operationData.status !== "completed" || operationData.videoUri !== gcsUri) {
+      return sendError(res, 404, "এই ভিডিওটি তোমার সম্পন্ন Operation-এর সঙ্গে মেলেনি।");
+    }
+    if (!isGcsUriWithinPrefix(gcsUri, configured)) return sendError(res, 403, "এই ভিডিওটি কনফিগার করা Storage Folder-এর মধ্যে নেই।");
+    const match = /^gs:\/\/([a-z0-9][a-z0-9._-]{1,220})\/(.+)$/i.exec(gcsUri);
+    if (!match) return sendError(res, 400, "Cloud Storage video URI সঠিক নয়।");
+    const tokenProvider = (await getEnabledVertexProviders("video-generation")).find(provider =>
+      provider.id === operationData.providerId && provider.model === operationData.model);
+    if (!tokenProvider) return sendError(res, 503, "এই ভিডিওর Provider বর্তমানে চালু নেই।");
+    const token = await getVertexAccessToken(tokenProvider);
+    const objectUrl = new URL("https://storage.googleapis.com/storage/v1/b/" +
+      encodeURIComponent(match[1]) + "/o/" + encodeURIComponent(match[2]) + "?alt=media");
+    const response = await fetch(objectUrl, {
+      headers: { Authorization: "Bearer " + token }, redirect: "error", signal: AbortSignal.timeout(90000)
+    });
+    if (!response.ok) return sendError(res, response.status === 404 ? 404 : 502, "Cloud Storage থেকে ভিডিও আনা যায়নি। Bucket permission ও output URI পরীক্ষা করো।");
+    const length = Number(response.headers.get("content-length") || 0);
+    if (length > 64 * 1024 * 1024) return sendError(res, 413, "ভিডিওটি 64 MB-এর বেশি; এই Download Route-এর সীমা অতিক্রম করেছে।");
+    const bytes = await readResponseBytesLimited(response, 64 * 1024 * 1024);
+    if (!bytes.length) return sendError(res, 502, "Cloud Storage থেকে খালি ভিডিও এসেছে।");
+    res.set({
+      "Content-Type": "video/mp4",
+      "Content-Length": String(bytes.length),
+      "Content-Disposition": 'attachment; filename="mukamah-video.mp4"',
+      "Cache-Control": "private, no-store"
+    });
+    return res.send(bytes);
+  } catch (error) {
+    console.error("Veo Storage download failed:", error.message);
+    return sendError(res, 502, "Cloud Storage থেকে ভিডিও ডাউনলোড করা যায়নি।");
+  }
+});
+
+app.post("/api/music/generate", requireUser, requireEnabledAPICategory("music-generation"), async (req, res) => {
+  const startedAt = Date.now();
+  if (!firebaseReady) return sendError(res, 503, "Music Generation database প্রস্তুত নয়।");
+  try {
+    const prompt = safeText(req.body?.prompt, 2000);
+    if (!prompt) return sendError(res, 400, "Music তৈরির জন্য Prompt দিতে হবে।");
+    const negativePrompt = safeText(req.body?.negativePrompt, 1000);
+    const quota = await reserveMessage(req.user.uid, req.isAnonymous);
+    if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
+    const providers = (await getEnabledVertexProviders("music-generation")).filter(provider => provider.model === "lyria-002" && new URL(provider.baseURL).pathname.endsWith("/models"));
+    if (!providers.length) return sendError(res, 503, "Music Generation-এর Vertex AI Service Account Provider চালু নেই।");
+    let lastError;
+    for (const provider of providers) {
+      const t = Date.now();
+      try {
+        const endpoint = validateVertexEndpoint(provider.baseURL, "/models");
+        const token = await getVertexAccessToken(provider);
+        const response = await fetch(endpoint.toString().replace(/\/$/, "") + "/" + encodeURIComponent(provider.model) + ":predict", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
+          body: JSON.stringify({
+            instances: [{ prompt, ...(negativePrompt ? { negative_prompt: negativePrompt } : {}) }],
+            parameters: { sample_count: 1 }
+          }),
+          signal: AbortSignal.timeout(120000)
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) { const error = new Error("Vertex Lyria generation failed"); error.status = response.status; throw error; }
+        const audio = payload?.predictions?.[0]?.audioContent;
+        const mimeType = payload?.predictions?.[0]?.mimeType || "audio/wav";
+        if (typeof audio !== "string" || mimeType !== "audio/wav") throw new Error("Vertex Lyria returned no WAV audio");
+        const bytes = Buffer.from(audio, "base64");
+        if (!bytes.length || bytes.length > 12 * 1024 * 1024) throw new Error("Generated audio is empty or exceeds 12 MB");
+        await logCapability("music-generation", provider, "success", "VERTEX_MUSIC_GENERATED", "Music generated.", Date.now() - t, req.user.uid);
+        res.set("Cache-Control", "no-store");
+        return res.json({ ok: true, audioData: "data:audio/wav;base64," + bytes.toString("base64"), mimeType: "audio/wav", provider: safeText(provider.name, 80), quota, durationMs: Date.now() - startedAt });
+      } catch (error) {
+        lastError = error;
+        const safe = safeProviderTestError(error);
+        await logCapability("music-generation", provider, "error", safe.code, safe.message, Date.now() - t, req.user.uid, Number(error?.status || 0) || null);
+      }
+    }
+    const safe = safeProviderTestError(lastError || new Error("No Vertex music provider"));
+    return res.status(502).json({ ok: false, code: safe.code, error: "Music তৈরি করা যায়নি। Vertex AI project, service-account permissions ও Lyria model access যাচাই করো।" });
+  } catch (error) {
+    console.error("Vertex music generation failed:", error.message);
+    return sendError(res, 500, "Music তৈরি করা যায়নি।");
+  }
+});
+
+// ANTHROPIC MESSAGES: image understanding, PDF document analysis and translation.
+app.post("/api/anthropic/:categoryId/execute", requireUser, requireEnabledAPICategory(req => req.params.categoryId), async (req, res) => {
+  const startedAt = Date.now();
+  const categoryId = safeText(req.params.categoryId, 64);
+  if (!["image-understanding", "pdf-document", "translation"].includes(categoryId)) {
+    return sendError(res, 404, "এই Anthropic Category-র Execution Adapter চালু নয়।");
+  }
+  if (!firebaseReady) return sendError(res, 503, "Anthropic Capability database প্রস্তুত নয়।");
+  try {
+    const textInput = categoryId === "translation" ? normalizeTranslationInput(req.body?.text, 10000) : safeText(req.body?.text, 10000);
+    const file = categoryId === "pdf-document" ? parsePdfDocumentData(req.body?.fileData, 1024 * 1024) : req.body?.fileData ? validBase64Payload(req.body.fileData, 1024 * 1024) : null;
+    if (categoryId === "translation" && !textInput) return sendError(res, 400, "অনুবাদের জন্য Text দিতে হবে।");
+    if (categoryId === "image-understanding" && (!file || !["image/jpeg", "image/png", "image/gif", "image/webp"].includes(file.mimeType))) {
+      return sendError(res, 400, "JPEG, PNG, GIF অথবা WEBP ছবির Data URL দিতে হবে (সর্বোচ্চ ১ MB)।");
+    }
+    if (categoryId === "pdf-document" && !file) {
+      return sendError(res, 400, "PDF Document-এর সঠিক Data URL দিতে হবে (সর্বোচ্চ ১ MB)।");
+    }
+    const quota = await reserveMessage(req.user.uid, req.isAnonymous);
+    if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
+    const providers = await getEnabledAnthropicProviders(categoryId);
+    if (!providers.length) return sendError(res, 503, "এই Category-র Anthropic Messages Provider চালু নেই।");
+    const target = normalizeTranslationTarget(req.body?.targetLanguage);
+    const prompt = safeText(req.body?.prompt, 2000) || (categoryId === "image-understanding"
+      ? "ছবিটিতে কী দেখা যাচ্ছে? বিস্তারিতভাবে বর্ণনা করো।"
+      : categoryId === "pdf-document"
+        ? "এই PDF-টি বিশ্লেষণ করে মূল বিষয়, গুরুত্বপূর্ণ তথ্য ও সারাংশ দাও।"
+        : buildTranslationPrompt(target));
+    const content = [];
+    if (categoryId === "translation") content.push({ type: "text", text: prompt + "\n\n" + textInput });
+    else if (categoryId === "image-understanding") {
+      content.push({ type: "image", source: { type: "base64", media_type: file.mimeType, data: file.buffer.toString("base64") } });
+      content.push({ type: "text", text: prompt });
+    } else {
+      content.push({ type: "document", source: { type: "base64", media_type: "application/pdf", data: file.buffer.toString("base64") } });
+      content.push({ type: "text", text: prompt });
+    }
+    let lastError;
+    for (const provider of providers) {
+      const t = Date.now();
+      try {
+        const rawAnswer = await runAnthropicMessage(provider, content, 3000);
+        const answer = categoryId === "translation" ? extractTranslationText(rawAnswer) : rawAnswer;
+        if (!answer) throw new Error("Anthropic returned an empty response");
+        await logCapability(categoryId, provider, "success", "ANTHROPIC_" + categoryId.toUpperCase().replace(/-/g, "_") + "_OK", "Anthropic capability executed.", Date.now() - t, req.user.uid);
+        res.set("Cache-Control", "no-store");
+        return res.json({ ok: true, result: answer, provider: safeText(provider.name, 80), quota, durationMs: Date.now() - startedAt });
+      } catch (error) {
+        lastError = error;
+        const safe = safeProviderTestError(error);
+        await logCapability(categoryId, provider, "error", safe.code, safe.message, Date.now() - t, req.user.uid, Number(error?.status || 0) || null);
+      }
+    }
+    const safe = safeProviderTestError(lastError || new Error("No Anthropic provider"));
+    return res.status(502).json({ ok: false, code: safe.code, error: "Anthropic capability request সম্পন্ন হয়নি। Model ও API permissions যাচাই করো।" });
+  } catch (error) {
+    console.error("Anthropic capability failed:", categoryId, error.message);
+    return sendError(res, 500, "Anthropic capability request সম্পন্ন করা যায়নি।");
+  }
+});
+
+// GEMINI NATIVE DOCUMENT, VIDEO AND AUDIO UNDERSTANDING + TRANSLATION.
+app.post("/api/gemini/:categoryId/execute", requireUser, requireEnabledAPICategory(req => req.params.categoryId), async (req, res) => {
+  const startedAt = Date.now();
+  const categoryId = safeText(req.params.categoryId, 64);
+  const mimeRules = {
+    "pdf-document": ["application/pdf", "text/plain"],
+    "video-understanding": ["video/mp4", "video/webm", "video/quicktime"],
+    "audio-understanding": ["audio/mpeg", "audio/mp3", "audio/wav", "audio/x-wav", "audio/mp4", "audio/m4a", "audio/webm", "audio/ogg", "audio/flac"],
+    "ocr": ["image/png", "image/jpeg", "image/webp"]
+  };
+  if (!["pdf-document", "video-understanding", "audio-understanding", "translation", "ocr"].includes(categoryId)) {
+    return sendError(res, 404, "এই Gemini Category-র Execution Adapter চালু নয়।");
+  }
+  if (!firebaseReady) return sendError(res, 503, "Gemini Capability database প্রস্তুত নয়।");
+  try {
+    const textInput = categoryId === "translation" ? normalizeTranslationInput(req.body?.text, 10000) : validatePdfText(req.body?.text, 10000);
+    const rawFile = req.body?.fileData;
+    const file = categoryId === "video-understanding"
+      ? parseVideoUnderstandingData(rawFile, 1024 * 1024)
+      : categoryId === "audio-understanding"
+        ? parseAudioUnderstandingData(rawFile, 8 * 1024 * 1024)
+        : categoryId === "pdf-document" && rawFile?.startsWith?.("data:application/pdf;base64,")
+          ? parsePdfDocumentData(rawFile, 1024 * 1024)
+          : rawFile ? validBase64Payload(rawFile, 1024 * 1024) : null;
+    if (categoryId === "translation" && !textInput) return sendError(res, 400, "অনুবাদের জন্য Text দিতে হবে।");
+    if (categoryId === "video-understanding" && !file) {
+      return sendError(res, 400, "সঠিক MP4, WebM অথবা QuickTime ভিডিও Data URL দিতে হবে (সর্বোচ্চ ১ MB)।");
+    }
+    if (categoryId === "audio-understanding" && !file) {
+      return sendError(res, 400, "সঠিক MP3, WAV, M4A, WEBM, OGG অথবা FLAC Audio Data URL দিতে হবে (সর্বোচ্চ ৮ MB)।");
+    }
+    if (categoryId === "pdf-document" && rawFile?.startsWith?.("data:application/pdf;base64,") && !file) {
+      return sendError(res, 400, "PDF-এর ফাইল Signature সঠিক নয় অথবা ফাইলটি ১ MB সীমা অতিক্রম করেছে।");
+    }
+    if (categoryId !== "translation" && categoryId !== "video-understanding" && categoryId !== "audio-understanding"
+      && (!file || !mimeRules[categoryId].includes(file.mimeType))) {
+      return sendError(res, 400, "এই Category-র জন্য সমর্থিত File Data URL দিতে হবে (সর্বোচ্চ ১ MB)।");
+    }
+    const quota = await reserveMessage(req.user.uid, req.isAnonymous);
+    if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
+    const providers = await getEnabledGeminiProviders(categoryId);
+    if (!providers.length) return sendError(res, 503, "এই Category-র Gemini Native Provider চালু নেই।");
+    const target = normalizeTranslationTarget(req.body?.targetLanguage);
+    const prompt = categoryId === "audio-understanding" ? buildAudioUnderstandingPrompt(req.body?.prompt) : safeText(req.body?.prompt, 2000) || ({
+      "pdf-document": "এই ডকুমেন্টটি বিশ্লেষণ করে মূল বিষয়, গুরুত্বপূর্ণ তথ্য ও সারাংশ দাও।",
+      "video-understanding": "এই ভিডিওর বিষয়বস্তু, দৃশ্য ও গুরুত্বপূর্ণ ঘটনাগুলো সংক্ষেপে বর্ণনা করো।",
+      "audio-understanding": buildAudioUnderstandingPrompt(req.body?.prompt),
+      "ocr": "ছবির সব দৃশ্যমান লেখা হুবহু শনাক্ত করে সাজানোভাবে দাও। অনুমান করে কোনো লেখা যোগ করবে না.",
+      translation: buildTranslationPrompt(target)
+    })[categoryId];
+    const parts = [{ text: categoryId === "translation" ? prompt + "\n\n" + textInput : prompt }];
+    if (file) {
+      parts.push(categoryId === "video-understanding"
+        ? { inlineData: { mimeType: file.mimeType, data: file.base64 } }
+        : categoryId === "audio-understanding"
+          ? { inlineData: { mimeType: file.mimeType, data: file.base64 } }
+          : { inlineData: { mimeType: file.mimeType, data: file.buffer.toString("base64") } });
+    }
+    let lastError;
+    for (const provider of providers) {
+      const t = Date.now();
+      try {
+        const result = await runGeminiGenerate(provider, [{ parts }]);
+        const answer = categoryId === "video-understanding"
+          ? extractGeminiVideoUnderstandingText(result.answer)
+          : categoryId === "audio-understanding" ? extractAudioUnderstandingText(result.answer)
+            : categoryId === "translation" ? extractTranslationText(result.answer) : result.answer;
+        await logCapability(categoryId, provider, "success", "GEMINI_" + categoryId.toUpperCase().replace(/-/g, "_") + "_OK", "Gemini capability executed.", Date.now() - t, req.user.uid);
+        res.set("Cache-Control", "no-store");
+        return res.json({ ok: true, result: answer, provider: safeText(provider.name, 80), quota, durationMs: Date.now() - startedAt });
+      } catch (error) {
+        lastError = error;
+        const safe = safeProviderTestError(error);
+        await logCapability(categoryId, provider, "error", safe.code, safe.message, Date.now() - t, req.user.uid, Number(error?.status || 0) || null);
+      }
+    }
+    const safe = safeProviderTestError(lastError || new Error("No Gemini provider"));
+    return res.status(502).json({ ok: false, code: safe.code, error: "Gemini capability request সম্পন্ন হয়নি। Provider Model ও File support যাচাই করো।" });
+  } catch (error) {
+    console.error("Gemini capability failed:", categoryId, error.message);
+    return sendError(res, 500, "Gemini capability request সম্পন্ন করা যায়নি।");
+  }
+});
+
+// GROUNDED WEB SEARCH through Gemini Google Search tool.
+app.post("/api/search/grounded", requireUser, requireEnabledAPICategory("web-search"), async (req, res) => {
+  const startedAt = Date.now();
+  if (!firebaseReady) return sendError(res, 503, "Web Search database প্রস্তুত নয়।");
+  try {
+    const query = safeText(req.body?.query, 2000);
+    if (!query) return sendError(res, 400, "Search Query দিতে হবে।");
+    const quota = await reserveMessage(req.user.uid, req.isAnonymous);
+    if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
+    const providers = await getEnabledGeminiProviders("web-search");
+    if (!providers.length) return sendError(res, 503, "Web Search-এর Gemini Native Provider চালু নেই।");
+    let lastError;
+    for (const provider of providers) {
+      const t = Date.now();
+      try {
+        const result = await runGeminiGenerate(provider, [{ parts: [{ text: query }] }], [{ google_search: {} }]);
+        await logCapability("web-search", provider, "success", "GEMINI_WEB_SEARCH_OK", "Grounded web search completed.", Date.now() - t, req.user.uid);
+        res.set("Cache-Control", "no-store");
+        return res.json({ ok: true, answer: result.answer, grounding: result.grounding, provider: safeText(provider.name, 80), quota, durationMs: Date.now() - startedAt });
+      } catch (error) {
+        lastError = error;
+        const safe = safeProviderTestError(error);
+        await logCapability("web-search", provider, "error", safe.code, safe.message, Date.now() - t, req.user.uid, Number(error?.status || 0) || null);
+      }
+    }
+    const safe = safeProviderTestError(lastError || new Error("No search provider"));
+    return res.status(502).json({ ok: false, code: safe.code, error: "Grounded Web Search সম্পন্ন হয়নি। Gemini Model ও Google Search tool support যাচাই করো।" });
+  } catch (error) {
+    console.error("Grounded web search failed:", error.message);
+    return sendError(res, 500, "Web Search সম্পন্ন করা যায়নি।");
+  }
+});
+
+// URL CONTEXT browsing: Gemini processes a user-provided public URL without server-side fetching.
+app.post("/api/browse/url", requireUser, requireEnabledAPICategory("web-browsing"), async (req, res) => {
+  const startedAt = Date.now();
+  if (!firebaseReady) return sendError(res, 503, "Web Browsing database প্রস্তুত নয়।");
+  try {
+    const rawUrl = safeText(req.body?.url, 2048);
+    let parsed;
+    try { parsed = new URL(rawUrl); } catch { return sendError(res, 400, "সঠিক Public HTTP/HTTPS URL দিতে হবে।"); }
+    if (!["http:", "https:"].includes(parsed.protocol) || parsed.username || parsed.password
+      || !parsed.hostname || ["localhost", "127.0.0.1", "::1"].includes(parsed.hostname.toLowerCase())
+      || /(^|\.)((local)|(internal))$/i.test(parsed.hostname)) {
+      return sendError(res, 400, "শুধু Public HTTP/HTTPS URL ব্যবহার করা যাবে।");
+    }
+    const task = safeText(req.body?.prompt, 2000) || "এই পেজের মূল বিষয়, গুরুত্বপূর্ণ তথ্য ও প্রাসঙ্গিক বিবরণ সংক্ষেপে দাও।";
+    const quota = await reserveMessage(req.user.uid, req.isAnonymous);
+    if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
+    const providers = await getEnabledGeminiProviders("web-browsing");
+    if (!providers.length) return sendError(res, 503, "Web Browsing-এর Gemini Native Provider চালু নেই।");
+    let lastError;
+    for (const provider of providers) {
+      const t = Date.now();
+      try {
+        const result = await runGeminiGenerate(provider, [{ parts: [{ text: task + "\nURL: " + parsed.toString() }] }], [{ url_context: {} }]);
+        await logCapability("web-browsing", provider, "success", "GEMINI_URL_CONTEXT_OK", "URL context completed.", Date.now() - t, req.user.uid);
+        res.set("Cache-Control", "no-store");
+        return res.json({ ok: true, answer: result.answer, grounding: result.grounding, provider: safeText(provider.name, 80), quota, durationMs: Date.now() - startedAt });
+      } catch (error) {
+        lastError = error;
+        const safe = safeProviderTestError(error);
+        await logCapability("web-browsing", provider, "error", safe.code, safe.message, Date.now() - t, req.user.uid, Number(error?.status || 0) || null);
+      }
+    }
+    const safe = safeProviderTestError(lastError || new Error("No URL context provider"));
+    return res.status(502).json({ ok: false, code: safe.code, error: "URL Browsing সম্পন্ন হয়নি। Gemini Model ও URL Context tool support যাচাই করো।" });
+  } catch (error) {
+    console.error("Web Browsing failed:", error.message);
+    return sendError(res, 500, "Web Browsing সম্পন্ন করা যায়নি।");
+  }
+});
+
+// OCR: extract readable text from supported image inputs.
+// OCR: validate image bytes and extract text through OpenAI-compatible or Gemini Native vision models.
+app.post("/api/ocr/extract", requireUser, requireEnabledAPICategory("ocr"), async (req, res) => {
+  const startedAt = Date.now();
+  if (!firebaseReady) return sendError(res, 503, "OCR database প্রস্তুত নয়।");
+  try {
+    const image = parseOCRImageData(req.body?.imageData, 1024 * 1024);
+    if (!image) {
+      return sendError(res, 400, "সঠিক PNG, JPEG অথবা WEBP ছবির Data URL দিতে হবে (সর্বোচ্চ ১ MB)।");
+    }
+    const prompt = safeText(req.body?.prompt, 1500)
+      || "ছবির সব দৃশ্যমান লেখা হুবহু শনাক্ত করে পড়ার ক্রম অনুযায়ী সাজিয়ে দাও। বানান, সংখ্যা ও বিরামচিহ্ন অপরিবর্তিত রাখো। অস্পষ্ট লেখা অনুমান করবে না; প্রয়োজনে [অস্পষ্ট] লিখবে।";
+    const quota = await reserveMessage(req.user.uid, req.isAnonymous);
+    if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
+    const providers = (await getEnabledVisionProviders("ocr"))
+      .filter(provider => ["openai-compatible", "gemini-native"].includes(provider.protocol));
+    if (!providers.length) return sendError(res, 503, "OCR-এর জন্য OpenAI-compatible অথবা Gemini Native Vision Provider চালু নেই।");
+    let lastError;
+    for (const provider of providers) {
+      const t = Date.now();
+      try {
+        let textResult;
+        if (provider.protocol === "openai-compatible") {
+          const client = new OpenAI({
+            apiKey: decryptProviderApiKey(provider.encryptedApiKey),
+            baseURL: provider.baseURL,
+            timeout: 45000,
+            maxRetries: 0
+          });
+          const completion = await client.chat.completions.create({
+            model: provider.model,
+            messages: [{
+              role: "user",
+              content: [
+                { type: "text", text: prompt },
+                { type: "image_url", image_url: { url: image.dataURL } }
+              ]
+            }],
+            max_tokens: 3000
+          });
+          textResult = extractOCROpenAIText(completion);
+        } else {
+          const result = await runGeminiGenerate(provider, [{
+            role: "user",
+            parts: [
+              { text: prompt },
+              { inlineData: { mimeType: image.mimeType, data: image.base64 } }
+            ]
+          }]);
+          textResult = extractOCRGeminiText(result.answer);
+        }
+        await logCapability("ocr", provider, "success", "OCR_OK", "OCR completed.", Date.now() - t, req.user.uid);
+        res.set("Cache-Control", "no-store");
+        res.set("Pragma", "no-cache");
+        return res.json({
+          ok: true,
+          text: textResult,
+          provider: safeText(provider.name, 80),
+          quota,
+          durationMs: Date.now() - startedAt
+        });
+      } catch (error) {
+        lastError = error;
+        const safe = safeProviderTestError(error);
+        await logCapability("ocr", provider, "error", safe.code, safe.message, Date.now() - t, req.user.uid, Number(error?.status || 0) || null);
+      }
+    }
+    const safe = safeProviderTestError(lastError || new Error("No OCR provider"));
+    return res.status(502).json({
+      ok: false,
+      code: safe.code,
+      error: "ছবির লেখা শনাক্ত করা যায়নি। Provider Model ও Image Input support যাচাই করো।"
+    });
+  } catch (error) {
+    console.error("OCR extraction failed:", error.message);
+    return sendError(res, 500, "ছবির লেখা শনাক্ত করা যায়নি।");
+  }
+});
+
+// IMAGE UNDERSTANDING: OpenAI-compatible, Gemini Native and Anthropic Messages vision providers.
+app.post("/api/vision/analyze", requireUser, requireEnabledAPICategory("image-understanding"), async (req, res) => {
+  const startedAt = Date.now();
+  if (!firebaseReady) return sendError(res, 503, "Vision API database প্রস্তুত নয়।");
+  try {
+    const imageData = typeof req.body?.imageData === "string" ? req.body.imageData : "";
+    const prompt = safeText(req.body?.prompt, 2000) || "ছবিটিতে কী দেখা যাচ্ছে? বিস্তারিতভাবে বর্ণনা করো।";
+    const image = parseVisionImageData(imageData, 1024 * 1024);
+    if (!image) return sendError(res, 400, "PNG, JPEG অথবা WEBP ছবির সঠিক Base64 Data URL দিতে হবে; ছবির আকার সর্বোচ্চ ১ MB।");
+
+    const quota = await reserveMessage(req.user.uid, req.isAnonymous);
+    if (!quota.allowed) {
+      return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
+    }
+
+    const enabled = await getEnabledVisionProviders("image-understanding");
+    if (!enabled.length) return sendError(res, 503, "Image Understanding-এর জন্য OpenAI-compatible অথবা Gemini Vision Provider চালু ও সংরক্ষণ করা হয়নি।");
+
+    let lastError = null;
+    for (const provider of enabled) {
+      const providerStartedAt = Date.now();
+      try {
+        const answer = await runVisionProvider(provider, image, prompt);
+        if (!answer) throw new Error("Vision provider returned an empty answer");
+        try {
+          await writeUniversalAPIProviderLog("image-understanding", {
+            providerId: provider.id,
+            providerName: safeText(provider.name, 80),
+            result: "success",
+            code: "VISION_ANALYSIS_OK",
+            message: "Image analysis completed.",
+            durationMs: Date.now() - providerStartedAt,
+            testedBy: req.user.uid
+          });
+        } catch (logError) {
+          console.error("Vision provider success log failed:", logError.message);
+        }
+        res.set("Cache-Control", "no-store");
+        return res.json({
+          ok: true,
+          answer,
+          provider: safeText(provider.name, 80),
+          quota,
+          durationMs: Date.now() - startedAt
+        });
+      } catch (error) {
+        lastError = error;
+        const safeError = safeProviderTestError(error);
+        try {
+          await writeUniversalAPIProviderLog("image-understanding", {
+            providerId: provider.id,
+            providerName: safeText(provider.name, 80),
+            result: "error",
+            code: safeError.code,
+            message: safeError.message,
+            status: Number(error?.status || error?.response?.status || 0) || null,
+            durationMs: Date.now() - providerStartedAt,
+            testedBy: req.user.uid
+          });
+        } catch (logError) {
+          console.error("Vision provider error log failed:", logError.message);
+        }
+      }
+    }
+    const safeError = safeProviderTestError(lastError || new Error("No Vision provider responded"));
+    console.error("Vision analysis failed for all configured providers:", safeError.code);
+    return res.status(502).json({
+      ok: false,
+      code: safeError.code,
+      error: "ছবিটি বিশ্লেষণ করা যায়নি। Provider Settings ও API Model যাচাই করে আবার চেষ্টা করো।",
+      durationMs: Date.now() - startedAt
+    });
+  } catch (error) {
+    console.error("Vision analysis request failed:", error.message);
+    return sendError(res, 500, "ছবিটি বিশ্লেষণ করা যায়নি। কিছুক্ষণ পর আবার চেষ্টা করো।");
+  }
+});
+
+app.post("/api/admin/api-providers/test", requireUser, requireOwner, async (req, res) => {
+  const startedAt = Date.now();
+  let categoryId = "";
+  let providerId = "";
+  let providerName = "";
+  try {
+    if (!firebaseReady) return sendError(res, 503, "API Provider database প্রস্তুত নয়।");
+    categoryId = safeText(req.body?.categoryId, 64);
+    providerId = safeText(req.body?.providerId, 64);
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(categoryId) || !/^[a-zA-Z0-9_-]{1,64}$/.test(providerId)) {
+      return sendError(res, 400, "সঠিক Category ID ও Provider ID দিতে হবে।");
+    }
+    if (categoryId === "chat-text") {
+      return sendError(res, 400, "Chat & Text AI আগের AI Provider Manager থেকেই পরীক্ষা করতে হবে।");
+    }
+    const category = await getAPICategoryById(categoryId);
+    if (!category) return sendError(res, 404, "API Category পাওয়া যায়নি。");
+
+    const configSnap = await db.collection("adminSettings").doc("apiProviders_" + categoryId).get();
+    const providers = configSnap.exists && Array.isArray(configSnap.data()?.providers)
+      ? configSnap.data().providers : [];
+    const provider = providers.find(item => item.id === providerId);
+    if (!provider) return sendError(res, 404, "এই Category-তে Provider পাওয়া যায়নি।");
+    providerName = safeText(provider.name, 80);
+    if (!["openai-compatible", "gemini-native", "anthropic-messages", "vertex-ai-service-account", "piston-sandbox"].includes(provider.protocol)) {
+      return sendError(res, 400, "এই Protocol-এর Connection Test এখনো সমর্থিত নয়।");
+    }
+    // Public Piston-compatible runners may not require a token; all other
+    // supported protocols require an encrypted credential before probing.
+    if (provider.protocol !== "piston-sandbox" && !provider.encryptedApiKey) {
+      return sendError(res, 400, "এই Provider-এর API Key বা Service Account সংরক্ষিত নেই।");
+    }
+
+    const apiKey = provider.encryptedApiKey ? decryptProviderApiKey(provider.encryptedApiKey) : "";
+    const probeResult = await probeUniversalAPIProvider(provider, apiKey, categoryId);
+
+    const durationMs = Date.now() - startedAt;
+    const probeMessage = safeText(probeResult?.message, 240);
+    await writeUniversalAPIProviderLog(categoryId, {
+      providerId,
+      providerName,
+      result: "success",
+      code: "CONNECTED",
+      message: probeMessage || "Provider connection probe succeeded.",
+      durationMs,
+      testedBy: req.user.uid
+    });
+    res.set("Cache-Control", "no-store");
+    return res.json({
+      ok: true,
+      categoryId,
+      providerId,
+      result: "success",
+      message: probeMessage || "Provider-এর Connection Test সফল হয়েছে।",
+      durationMs
+    });
+  } catch (error) {
+    const safeError = safeProviderTestError(error);
+    const durationMs = Date.now() - startedAt;
+    if (categoryId && providerId && firebaseReady) {
+      try {
+        await writeUniversalAPIProviderLog(categoryId, {
+          providerId,
+          providerName,
+          result: "error",
+          code: safeError.code,
+          message: safeError.message,
+          status: Number(error?.status || error?.response?.status || 0) || null,
+          durationMs,
+          testedBy: req.user?.uid || ""
+        });
+      } catch (logError) {
+        console.error("Universal API provider log write failed:", logError.message);
+      }
+    }
+    console.error("Universal API provider connection test failed:", safeError.code);
+    return res.status(502).json({
+      ok: false,
+      categoryId,
+      providerId,
+      result: "error",
+      code: safeError.code,
+      error: safeError.message,
+      durationMs
+    });
+  }
+});
+
+app.get("/api/admin/api-provider-logs", requireUser, requireOwner, async (req, res) => {
+  try {
+    if (!firebaseReady) return sendError(res, 503, "API Provider database প্রস্তুত নয়।");
+    const categoryId = safeText(req.query.categoryId, 64);
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(categoryId)) {
+      return sendError(res, 400, "সঠিক API Category ID দিতে হবে।");
+    }
+    if (categoryId === "chat-text") {
+      return sendError(res, 400, "Chat & Text AI-এর লগ আগের AI Provider Manager-এর জন্য আলাদা।");
+    }
+    const category = await getAPICategoryById(categoryId);
+    if (!category) return sendError(res, 404, "API Category পাওয়া যায়নি।");
+    const parsedLimit = Number.parseInt(req.query.limit, 10);
+    const limit = Number.isInteger(parsedLimit) ? Math.min(100, Math.max(1, parsedLimit)) : 30;
+    const snapshot = await db.collection("adminSettings")
+      .doc("apiProviderLogs_" + categoryId)
+      .collection("entries")
+      .orderBy("createdAt", "desc")
+      .limit(limit)
+      .get();
+    const logs = snapshot.docs.map(doc => {
+      const item = doc.data();
+      return {
+        id: doc.id,
+        providerId: safeText(item.providerId, 64),
+        providerName: safeText(item.providerName, 80),
+        result: item.result === "success" ? "success" : "error",
+        code: safeText(item.code, 40),
+        message: safeText(item.message, 240),
+        status: Number(item.status || 0) || null,
+        durationMs: Number(item.durationMs || 0),
+        createdAt: item.createdAt?.toDate?.().toISOString?.() || null
+      };
+    });
+    res.set("Cache-Control", "no-store");
+    return res.json({ ok: true, categoryId, logs });
+  } catch (error) {
+    console.error("Admin universal API provider logs read:", error.message);
+    return sendError(res, 500, "API Provider Error Logs লোড করা যায়নি।");
+  }
+});
+
 // OWNER AI PROVIDERS: API KEYS ARE ENCRYPTED AT REST AND NEVER RETURNED.
 function publicAIProvider(provider) {
   return {

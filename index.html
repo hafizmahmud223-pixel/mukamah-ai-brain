@@ -264,6 +264,8 @@ textarea{width:100%;resize:none;min-height:48px;max-height:130px;background:tran
   </div>
   <div class="tool-pop" id="toolPop">
     <button class="tool" onclick="searchWeb();toggleTools(false)">🌐 Web Search</button>
+    <button class="tool" onclick="openVideoGenerator();toggleTools(false)">🎬 AI ভিডিও তৈরি</button>
+    <button class="tool" onclick="openMusicGenerator();toggleTools(false)">🎵 AI মিউজিক তৈরি</button>
     <button class="tool" onclick="setStudyMode('math');toggleTools(false)">🧮 হিসাব-নিকাশ</button>
     <button class="tool" onclick="setStudyMode('study');toggleTools(false)">📚 পড়াশোনা</button>
     <button class="tool" onclick="document.getElementById('galleryInput').click();toggleTools(false)">🖼️ গ্যালারি</button>
@@ -292,6 +294,39 @@ textarea{width:100%;resize:none;min-height:48px;max-height:130px;background:tran
    <button class="voice-style-option" data-style="child" onclick="chooseVoiceStyle('child')"><span class="style-avatar">বা</span><span><b>বাচ্চা</b><small>হালকা ও প্রাণবন্ত কণ্ঠ</small></span><i>✓</i></button>
   </div><button class="voice-style-done" onclick="closeVoiceStyleModal()">সম্পন্ন</button>
  </section>
+</div>
+
+<div class="overlay" id="videoGenerator" onclick="if(event.target===this)closeVideoGenerator()">
+ <div class="dialog" style="width:min(94vw,520px);max-height:85vh;overflow:auto">
+  <div style="display:flex;align-items:center;justify-content:space-between;gap:12px"><h2>🎬 AI ভিডিও তৈরি</h2><button class="smallbtn" onclick="closeVideoGenerator()">✕</button></div>
+  <p>Veo 3.1 দিয়ে Prompt থেকে ভিডিও তৈরি করো। তৈরি হতে কয়েক মিনিট লাগতে পারে।</p>
+  <label for="videoPrompt">ভিডিওর বর্ণনা (Prompt)</label>
+  <textarea id="videoPrompt" rows="4" maxlength="3000" placeholder="কেমন ভিডিও তৈরি করতে চাও বিস্তারিত লেখো..." style="width:100%;box-sizing:border-box"></textarea>
+  <div style="display:flex;gap:10px;flex-wrap:wrap;margin:10px 0">
+   <label>অনুপাত <select id="videoAspect"><option value="9:16">9:16 Portrait</option><option value="16:9">16:9 Landscape</option></select></label>
+   <label>দৈর্ঘ্য <select id="videoDuration"><option value="4">4 সেকেন্ড</option><option value="6">6 সেকেন্ড</option><option value="8" selected>8 সেকেন্ড</option></select></label>
+   <label>কপি <select id="videoCount"><option value="1">১টি</option><option value="2">২টি</option><option value="3">৩টি</option><option value="4">৪টি</option></select></label>
+  </div>
+  <button class="send" id="videoGenerateButton" onclick="generateMukamahVideo()">ভিডিও তৈরি শুরু করো</button>
+  <p id="videoProgress" role="status" aria-live="polite"></p>
+  <video id="videoPreview" controls playsinline style="display:none;width:100%;max-height:360px;border-radius:12px;background:#111"></video>
+  <a id="videoDownload" class="smallbtn" style="display:none;text-align:center" download="mukamah-video.mp4">ভিডিও ডাউনলোড</a>
+ </div>
+</div>
+
+<div class="overlay" id="musicGenerator" onclick="if(event.target===this)closeMusicGenerator()">
+ <div class="dialog" style="width:min(94vw,520px);max-height:85vh;overflow:auto">
+  <div style="display:flex;align-items:center;justify-content:space-between;gap:12px"><h2>🎵 AI মিউজিক তৈরি</h2><button class="smallbtn" onclick="closeMusicGenerator()">✕</button></div>
+  <p>Lyria 2 দিয়ে তোমার বর্ণনা অনুযায়ী নতুন instrumental music তৈরি করো।</p>
+  <label for="musicPrompt">মিউজিকের বর্ণনা</label>
+  <textarea id="musicPrompt" rows="4" maxlength="2000" placeholder="যেমন: শান্ত পিয়ানো, সিনেমাটিক আবহ, ধীরে ধীরে আবেগপূর্ণ অর্কেস্ট্রা..." style="width:100%;box-sizing:border-box"></textarea>
+  <label for="musicNegativePrompt">যে ধরনের শব্দ চাই না (ঐচ্ছিক)</label>
+  <input id="musicNegativePrompt" maxlength="1000" placeholder="যেমন: vocals, drums, distortion" style="width:100%;box-sizing:border-box">
+  <button class="send" id="musicGenerateButton" onclick="generateMukamahMusic()">মিউজিক তৈরি করো</button>
+  <p id="musicProgress" role="status" aria-live="polite"></p>
+  <audio id="musicPreview" controls style="display:none;width:100%"></audio>
+  <a id="musicDownload" class="smallbtn" style="display:none;text-align:center" download="mukamah-music.wav">মিউজিক ডাউনলোড</a>
+ </div>
 </div>
 <div class="overlay" id="settings"><div class="dialog"><h2>সেটিংস</h2><p>এখান থেকে Mukamah AI-এর Chat, Image ও Web Search API URL যোগ বা পরিবর্তন করতে পারবেন। API key সরাসরি এই HTML-এ রাখবেন না।</p><label>Chat API URL</label><input id="apiUrl" placeholder="https://mukamah-ai-brain.onrender.com/api/chat"><label>Image API URL (ঐচ্ছিক)</label><input id="imageUrl" placeholder="https://your-server.com/api/image"><label>Search API URL (ঐচ্ছিক)</label><input id="searchUrl" placeholder="https://mukamah-ai-brain.onrender.com/api/search"><button class="send" onclick="saveSettings()">সংরক্ষণ</button><button class="smallbtn" onclick="closeSettings()">বন্ধ</button><p>এই HTML হলো অ্যাপের প্রথম সংস্করণ। সত্যিকারের AI উত্তর, ছবি তৈরি ও ওয়েব সার্চ চালাতে ব্যাকএন্ড/API সংযোগ প্রয়োজন।</p></div></div>
 <div class="overlay drawer-overlay" id="menuPanel" onclick="if(event.target===this)toggleMenu(false)">
@@ -766,6 +801,112 @@ async function submitStudentApplication(){if(!window.mukamahUser)return openLogi
 async function openOwnerDashboard(){if(!isMukamahAdmin())return setStatus('Owner অনুমতি নেই।');$('ownerPanel').style.display='flex';let body=$('ownerDashboardBody');body.textContent='লোড হচ্ছে...';try{let token=await firebase.auth().currentUser.getIdToken();let url=(cfg.apiUrl||DEFAULT_CHAT_API).replace('/api/chat','/api/admin/requests');let r=await fetch(url,{headers:{Authorization:'Bearer '+token}});let d=await readApiJson(r,'API');if(!r.ok)throw Error(d.error||'ড্যাশবোর্ড লোড হয়নি');let payments=d.payments||[],students=d.students||[];let paymentHtml=payments.length?payments.map(x=>'<div class=menu-item><b>'+escapeHTML(x.email||x.uid)+'</b><br>'+escapeHTML(x.plan?.type||'regular')+' · '+escapeHTML(x.plan?.term||'')+' '+escapeHTML(x.plan?.price||'')+'<br>মাধ্যম: '+escapeHTML(x.method||'')+'<br>প্রেরক: '+escapeHTML(x.senderNumber||'')+'<br>Txn: '+escapeHTML(x.transactionId||'')+'<br><button class=send onclick="reviewPayment(\''+x.id+'\',true)">Approve</button> <button class=smallbtn onclick="reviewPayment(\''+x.id+'\',false)">Reject</button></div>').join(''):'<p>কোনো অপেক্ষমাণ পেমেন্ট নেই।</p>';let studentHtml=students.length?students.map(x=>'<div class=menu-item><b>'+escapeHTML(x.name||'')+'</b><br>'+escapeHTML(x.institution||'')+' — '+escapeHTML(x.level||'')+'<br><a target=_blank rel=noopener href="'+escapeHTML(x.idImageUrl||'#')+'">Student ID দেখুন</a><br><button class=send onclick="reviewStudent(\''+x.id+'\',true)">Approve</button> <button class=smallbtn onclick="reviewStudent(\''+x.id+'\',false)">Reject</button></div>').join(''):'<p>কোনো অপেক্ষমাণ Student আবেদন নেই।</p>';body.innerHTML='<h3>পেমেন্ট অনুরোধ</h3>'+paymentHtml+'<h3>Student আবেদন</h3>'+studentHtml}catch(e){body.textContent='ড্যাশবোর্ড লোড হয়নি: '+e.message}}
 async function reviewPayment(id,approve){try{let token=await firebase.auth().currentUser.getIdToken();let endpoint=approve?'approve-payment':'reject-payment';let r=await fetch((cfg.apiUrl||DEFAULT_CHAT_API).replace('/api/chat','/api/admin/'+endpoint),{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},body:JSON.stringify({requestId:id})});let d=await readApiJson(r,'API');if(!r.ok)throw Error(d.error);setStatus(approve?'পেমেন্ট অনুমোদিত।':'পেমেন্ট Reject করা হয়েছে।');openOwnerDashboard()}catch(e){setStatus(e.message)}}
 async function reviewStudent(id,approve){try{let token=await firebase.auth().currentUser.getIdToken();let r=await fetch((cfg.apiUrl||DEFAULT_CHAT_API).replace('/api/chat','/api/admin/review-student'),{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},body:JSON.stringify({requestId:id,approve})});let d=await readApiJson(r,'API');if(!r.ok)throw Error(d.error);setStatus('Student আবেদন আপডেট হয়েছে।');openOwnerDashboard()}catch(e){setStatus(e.message)}}function closeOwnerDashboard(){$('ownerPanel').style.display='none'}
+
+
+
+let mukamahMusicObjectUrl=null;
+function openMusicGenerator(){
+ $('musicGenerator').style.display='flex';
+ $('musicProgress').textContent='';
+ $('musicPreview').style.display='none';
+ $('musicDownload').style.display='none';
+}
+function closeMusicGenerator(){
+ $('musicGenerator').style.display='none';
+}
+function showMukamahMusic(blob){
+ if(mukamahMusicObjectUrl)URL.revokeObjectURL(mukamahMusicObjectUrl);
+ mukamahMusicObjectUrl=URL.createObjectURL(blob);
+ const audio=$('musicPreview'),link=$('musicDownload');
+ audio.src=mukamahMusicObjectUrl;audio.style.display='block';
+ link.href=mukamahMusicObjectUrl;link.style.display='inline-block';
+}
+async function generateMukamahMusic(){
+ const prompt=$('musicPrompt').value.trim();
+ if(!prompt){$('musicProgress').textContent='আগে মিউজিকের বর্ণনা লিখো।';return;}
+ const button=$('musicGenerateButton');
+ button.disabled=true;button.textContent='মিউজিক তৈরি হচ্ছে…';
+ $('musicProgress').textContent='Lyria 2-এ অনুরোধ পাঠানো হচ্ছে। কিছুক্ষণ অপেক্ষা করো…';
+ $('musicPreview').style.display='none';$('musicDownload').style.display='none';
+ try{
+  const response=await fetch(apiRoot()+'/api/music/generate',{
+   method:'POST',
+   headers:await getAuthHeaders(true),
+   body:JSON.stringify({prompt,negativePrompt:$('musicNegativePrompt').value.trim()})
+  });
+  const data=await readApiJson(response,'Music API');
+  if(!response.ok)throw new Error(data.error||'মিউজিক তৈরি করা যায়নি।');
+  if(typeof data.audioData!=='string'||!data.audioData.startsWith('data:audio/wav;base64,'))throw new Error('Backend থেকে WAV Audio পাওয়া যায়নি।');
+  const raw=atob(data.audioData.split(',')[1]),parts=[];
+  for(let i=0;i<raw.length;i+=1024*1024)parts.push(Uint8Array.from(raw.slice(i,i+1024*1024),c=>c.charCodeAt(0)));
+  showMukamahMusic(new Blob(parts,{type:'audio/wav'}));
+  $('musicProgress').textContent='সম্পন্ন! মিউজিকটি শুনে দেখো অথবা ডাউনলোড করো।';
+ }catch(error){$('musicProgress').textContent='সমস্যা: '+error.message;}
+ finally{button.disabled=false;button.textContent='মিউজিক তৈরি করো';}
+}
+
+let mukamahVideoPollTimer=null;
+let mukamahVideoObjectUrl=null;
+function openVideoGenerator(){
+ $('videoGenerator').style.display='flex';
+ $('videoProgress').textContent='';
+ $('videoPreview').style.display='none';
+ $('videoDownload').style.display='none';
+}
+function closeVideoGenerator(){
+ $('videoGenerator').style.display='none';
+ if(mukamahVideoPollTimer){clearTimeout(mukamahVideoPollTimer);mukamahVideoPollTimer=null;}
+}
+function showMukamahVideo(blob){
+ if(mukamahVideoObjectUrl)URL.revokeObjectURL(mukamahVideoObjectUrl);
+ mukamahVideoObjectUrl=URL.createObjectURL(blob);
+ const video=$('videoPreview'),link=$('videoDownload');
+ video.src=mukamahVideoObjectUrl;video.style.display='block';
+ link.href=mukamahVideoObjectUrl;link.style.display='inline-block';
+}
+async function generateMukamahVideo(){
+ const prompt=$('videoPrompt').value.trim();
+ if(!prompt){$('videoProgress').textContent='আগে ভিডিওর বর্ণনা লিখো।';return;}
+ const button=$('videoGenerateButton');
+ button.disabled=true;button.textContent='অনুরোধ পাঠানো হচ্ছে…';
+ $('videoProgress').textContent='Veo 3.1-এ ভিডিও তৈরির অনুরোধ পাঠানো হচ্ছে…';
+ $('videoPreview').style.display='none';$('videoDownload').style.display='none';
+ try{
+  const headers=await getAuthHeaders(true);
+  const response=await fetch(apiRoot()+'/api/video/generate',{method:'POST',headers,body:JSON.stringify({
+   prompt,aspectRatio:$('videoAspect').value,durationSeconds:Number($('videoDuration').value),sampleCount:Number($('videoCount').value)
+  })});
+  const data=await readApiJson(response,'Video API');
+  if(!response.ok)throw new Error(data.error||'ভিডিও তৈরির অনুরোধ ব্যর্থ হয়েছে।');
+  if(!data.operationName)throw new Error('Backend থেকে Video Operation ID পাওয়া যায়নি।');
+  $('videoProgress').textContent='ভিডিও তৈরি চলছে। কয়েক মিনিট অপেক্ষা করো…';
+  await pollMukamahVideo(data.operationName,Date.now());
+ }catch(error){$('videoProgress').textContent='সমস্যা: '+error.message;}
+ finally{button.disabled=false;button.textContent='ভিডিও তৈরি শুরু করো';}
+}
+async function pollMukamahVideo(operationName,startedAt){
+ if(Date.now()-startedAt>12*60*1000){$('videoProgress').textContent='ভিডিও তৈরি হতে বেশি সময় লাগছে। পরে আবার Status পরীক্ষা করো।';return;}
+ await new Promise(resolve=>{mukamahVideoPollTimer=setTimeout(resolve,8000);});
+ mukamahVideoPollTimer=null;
+ const response=await fetch(apiRoot()+'/api/video/status',{method:'POST',headers:await getAuthHeaders(true),body:JSON.stringify({operationName})});
+ const data=await readApiJson(response,'Video Status');
+ if(!response.ok||data.status==='failed')throw new Error(data.error||'ভিডিও তৈরি সম্পন্ন হয়নি।');
+ if(data.status==='running'){$('videoProgress').textContent='ভিডিও তৈরি চলছে…';return pollMukamahVideo(operationName,startedAt);}
+ if(data.status!=='completed')throw new Error('ভিডিওর অজানা Status পাওয়া গেছে।');
+ $('videoProgress').textContent='ভিডিও তৈরি হয়েছে। Preview প্রস্তুত করা হচ্ছে…';
+ let blob;
+ if(data.videoData&&data.videoData.startsWith('data:video/')){
+  const raw=atob(data.videoData.split(',')[1]),parts=[];
+  for(let i=0;i<raw.length;i+=1024*1024)parts.push(Uint8Array.from(raw.slice(i,i+1024*1024),c=>c.charCodeAt(0)));
+  blob=new Blob(parts,{type:'video/mp4'});
+ }else if(data.videoUri){
+  const download=await fetch(apiRoot()+'/api/video/download',{method:'POST',headers:await getAuthHeaders(true),body:JSON.stringify({videoUri:data.videoUri})});
+  if(!download.ok){const err=await readApiJson(download,'Video Download');throw new Error(err.error||'ভিডিও ডাউনলোড করা যায়নি।');}
+  blob=await download.blob();
+ }else throw new Error('ভিডিও ফাইল পাওয়া যায়নি।');
+ showMukamahVideo(blob);
+ $('videoProgress').textContent='সম্পন্ন! ভিডিওটি Preview করো অথবা ডাউনলোড করো।';
+}
 
 $('prompt').addEventListener('input',saveDraft);restoreDraft();render();initFirebaseAuth();
 </script></body></html>
