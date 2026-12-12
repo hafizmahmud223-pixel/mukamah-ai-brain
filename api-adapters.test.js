@@ -23,7 +23,9 @@ test("implemented adapters are available for supported category pairs",()=>{
 test("Custom REST is executable only for Translation, Embeddings and Moderation",()=>{
  for(const c of categories) assert.equal(getCategoryAdapterCatalog(c).find(x=>x.id==="custom-rest").status,["translation","embeddings-vector","moderation"].includes(c)?"available":"connectivity-only");
  assert.equal(API_ADAPTERS["custom-rest"].status,"connectivity-only");
- assert.equal(getCategoryAdapterCatalog("owner-created-category")[0].status,"connectivity-only");
+ const customCategory=getCategoryAdapterCatalog("owner-created-category");
+ assert.deepEqual(customCategory.map(item=>item.id),Object.keys(API_ADAPTERS));
+ assert.ok(customCategory.every(item=>item.status==="connectivity-only"));
 });
 test("allowlist normalization and HTTPS host validation",()=>{
  assert.deepEqual(normalizeAllowedHosts("API.Example.com., api.example.com"),["api.example.com"]);
