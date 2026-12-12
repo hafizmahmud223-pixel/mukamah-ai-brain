@@ -55,7 +55,11 @@ function setCapabilityStatus(categoryId,id,adapter) {
   return adapter;
 }
 export function getCategoryAdapterCatalog(categoryId) {
-  return (CATEGORY_ADAPTERS[categoryId] || ["custom-rest"]).map(id=>setCapabilityStatus(categoryId,id,{...API_ADAPTERS[id]}));
+  // Owner-created categories can select a known protocol without requiring an
+  // Android update. Availability remains category-specific: an adapter that
+  // has no execution implementation is explicitly reported as connectivity-only.
+  const ids = CATEGORY_ADAPTERS[categoryId] || Object.keys(API_ADAPTERS);
+  return ids.map(id=>setCapabilityStatus(categoryId,id,{...API_ADAPTERS[id]}));
 }
 export function getAPIAdapterCatalog() {
   return Object.entries(CATEGORY_ADAPTERS).map(([categoryId,ids])=>({categoryId,adapters:ids.map(id=>setCapabilityStatus(categoryId,id,{...API_ADAPTERS[id]}))}));
