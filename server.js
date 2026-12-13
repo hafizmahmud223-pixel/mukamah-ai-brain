@@ -1737,6 +1737,18 @@ app.post("/api/images/generate", requireUser, requireEnabledAPICategory("image-g
     const enabled = configured.filter(provider => provider?.enabled === true
       && ["openai-compatible", "gemini-native"].includes(provider?.protocol)
       && provider?.encryptedApiKey && provider?.baseURL && provider?.model);
+    // Cloudflare FLUX is backend-managed: credentials stay in Render env vars.
+    if (process.env.CLOUDFLARE_ACCOUNT_ID?.trim() && process.env.CLOUDFLARE_API_TOKEN?.trim()) {
+      enabled.push({
+        id: "cloudflare-flux-schnell",
+        name: "Cloudflare Workers AI — FLUX.1 Schnell",
+        protocol: "cloudflare-workers-ai",
+        model: "@cf/black-forest-labs/flux-1-schnell",
+        enabled: true,
+        priority: Number.MAX_SAFE_INTEGER,
+        encryptedApiKey: null
+      });
+    }
     const primaryId = safeText(config?.primaryProviderId, 64);
     enabled.sort((a, b) => a.id === primaryId ? -1 : b.id === primaryId ? 1
       : (Number(a.priority) || 0) - (Number(b.priority) || 0));
@@ -1747,7 +1759,36 @@ app.post("/api/images/generate", requireUser, requireEnabledAPICategory("image-g
       const providerStartedAt = Date.now();
       try {
         let imageResult;
-        if (provider.protocol === "gemini-native") {
+        if (provider.protocol === "cloudflare-workers-ai") {
+          const accountId = process.env.CLOUDFLARE_ACCOUNT_ID.trim();
+          const apiToken = process.env.CLOUDFLARE_API_TOKEN.trim();
+          const [width, height] = size.split("x").map(Number);
+          const controller = new AbortController();
+          const timeout = setTimeout(() => controller.abort(), 90000);
+          try {
+            const endpoint = "https://api.cloudflare.com/client/v4/accounts/"
+              + encodeURIComponent(accountId) + "/ai/run/"
+              + encodeURIComponent(provider.model);
+            const response = await fetch(endpoint, {
+              method: "POST",
+              headers: {
+                "Authorization": "Bearer " + apiToken,
+                "Content-Type": "application/json",
+                "Accept": "application/json"
+              },
+              redirect: "error",
+              signal: controller.signal,
+              body: JSON.stringify({ prompt, width, height, num_steps: 4 })
+            });
+            const payload = await response.json().catch(() => ({}));
+            if (!response.ok || payload?.success === false) {
+              const error = new Error("Cloudflare Workers AI image generation request failed");
+              error.status = response.status || 502;
+              throw error;
+            }
+            imageResult = extractCloudflareImageResult(payload);
+          } finally { clearTimeout(timeout); }
+        } else if (provider.protocol === "gemini-native") {
           const apiKey = decryptProviderApiKey(provider.encryptedApiKey);
           const base = versionedProviderBaseURL(provider.baseURL, "v1beta");
           const model = safeText(provider.model, 120).replace(/^models\//, "");
