@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { API_ADAPTERS, getAPIAdapterCatalog, getCategoryAdapterCatalog } from "./api-adapters.js";
 import { normalizeAllowedHosts, validateCustomRestURL, assertPublicCustomRestHost, extractCustomRestResult } from "./custom-rest-adapter.js";
-import { extractOpenAIImageResult, extractGeminiImageResult } from "./image-generation-adapter.js";
+import { extractOpenAIImageResult, extractGeminiImageResult, extractCloudflareImageResult } from "./image-generation-adapter.js";
 import { parseVisionImageData, extractOpenAIVisionText, extractGeminiVisionText } from "./vision-adapter.js";
 import { videoOperationDocId, isValidVeoOperationName, normalizeGcsPrefix, isGcsUriWithinPrefix, extractVeoVideoResult, readResponseBytesLimited } from "./video-generation-adapter.js";
 import { parseVideoUnderstandingData, extractGeminiVideoUnderstandingText, buildGeminiVideoModelMetadataURL } from "./video-understanding-adapter.js";
@@ -52,6 +52,15 @@ test("OpenAI image response mapping validates base64 and HTTPS URLs",()=>{
  assert.throws(()=>extractOpenAIImageResult({data:[{url:"http://images.example.com/a.png"}]}));
  assert.throws(()=>extractOpenAIImageResult({data:[{url:"https://user:pass@images.example.com/a.png"}]}));
 });
+test("Cloudflare Workers AI FLUX response maps validated PNG base64",()=>{
+ const encoded=Buffer.from("cloudflare-image").toString("base64");
+ const result=extractCloudflareImageResult({success:true,result:{image:encoded}});
+ assert.equal(result.image,"data:image/png;base64,"+encoded);
+ assert.equal(result.mimeType,"image/png");
+ assert.throws(()=>extractCloudflareImageResult({success:true,result:{image:"not base64!"}}));
+ assert.throws(()=>extractCloudflareImageResult({success:true,result:{}}));
+});
+
 test("Gemini native image response maps supported inline image parts",()=>{
  const encoded=Buffer.from("image-bytes").toString("base64");
  const result=extractGeminiImageResult({candidates:[{content:{parts:[{text:"Generated image"},{inlineData:{mimeType:"image/jpeg",data:encoded}}]}}]});
