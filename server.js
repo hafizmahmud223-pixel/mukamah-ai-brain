@@ -1958,7 +1958,7 @@ app.post("/api/images/generate", requireUser, requireEnabledAPICategory("image-g
     });
   } catch (error) {
     if (quotaReserved) {
-      try { await releaseImageQuotaReservation(req.user.uid); }
+      try { await releaseImageQuotaReservation(req.user.uid, imageReservationId); }
       catch (releaseError) { console.error("Image quota reservation release failed:", releaseError.message); }
       quotaReserved = false;
     }
