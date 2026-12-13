@@ -45,9 +45,10 @@ export function extractCloudflareImageResult(payload) {
     throw new Error("Cloudflare Workers AI returned no valid image data");
   }
   return {
-    image: "data:image/png;base64," + data,
+    // Cloudflare documents FLUX.1 schnell output as JPEG.
+    image: "data:image/jpeg;base64," + data,
     format: "data-url",
-    mimeType: "image/png",
+    mimeType: "image/jpeg",
     revisedPrompt: ""
   };
 }
