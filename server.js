@@ -6,7 +6,7 @@ import admin from "firebase-admin";
 import crypto from "node:crypto";
 import { getAPIAdapterCatalog, getCategoryAdapterCatalog } from "./api-adapters.js";
 import { normalizeAllowedHosts, validateCustomRestURL, assertPublicCustomRestHost, extractCustomRestResult, requestCustomRest } from "./custom-rest-adapter.js";
-import { extractOpenAIImageResult, extractGeminiImageResult } from "./image-generation-adapter.js";
+import { extractOpenAIImageResult, extractGeminiImageResult, extractCloudflareImageResult } from "./image-generation-adapter.js";
 import { normalizeImageQuotaState, canReserveImageQuota, reserveImageQuotaState, completeImageQuotaState, releaseImageQuotaState, imageQuotaSnapshot, IMAGE_QUOTA_LIMIT, IMAGE_QUOTA_WINDOW_MS } from "./image-quota-adapter.js";
 import { parseVisionImageData, extractOpenAIVisionText, extractGeminiVisionText } from "./vision-adapter.js";
 import { videoOperationDocId, isValidVeoOperationName, normalizeGcsPrefix, isGcsUriWithinPrefix, extractVeoVideoResult, readJsonResponseLimited, readResponseBytesLimited } from "./video-generation-adapter.js";
