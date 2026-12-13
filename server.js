@@ -7,6 +7,7 @@ import crypto from "node:crypto";
 import { getAPIAdapterCatalog, getCategoryAdapterCatalog } from "./api-adapters.js";
 import { normalizeAllowedHosts, validateCustomRestURL, assertPublicCustomRestHost, extractCustomRestResult, requestCustomRest } from "./custom-rest-adapter.js";
 import { extractOpenAIImageResult, extractGeminiImageResult } from "./image-generation-adapter.js";
+import { normalizeImageQuotaState, canReserveImageQuota, reserveImageQuotaState, completeImageQuotaState, releaseImageQuotaState, imageQuotaSnapshot, IMAGE_QUOTA_LIMIT, IMAGE_QUOTA_WINDOW_MS } from "./image-quota-adapter.js";
 import { parseVisionImageData, extractOpenAIVisionText, extractGeminiVisionText } from "./vision-adapter.js";
 import { videoOperationDocId, isValidVeoOperationName, normalizeGcsPrefix, isGcsUriWithinPrefix, extractVeoVideoResult, readJsonResponseLimited, readResponseBytesLimited } from "./video-generation-adapter.js";
 import { parseVideoUnderstandingData, extractGeminiVideoUnderstandingText, buildGeminiVideoModelMetadataURL } from "./video-understanding-adapter.js";
@@ -228,6 +229,86 @@ async function reserveMessage(uid, anonymous) {
       updatedAt: admin.firestore.FieldValue.serverTimestamp()
     }, { merge: true });
     return { allowed: true, limit: owner || premium ? null : limit };
+  });
+}
+
+async function reserveImageQuota(uid) {
+  const ref = db.collection("imageUsage").doc(uid);
+  return db.runTransaction(async tx => {
+    const usageSnap = await tx.get(ref);
+    const premiumSnap = await tx.get(db.collection("subscriptions").doc(uid));
+    const premiumData = premiumSnap.exists ? premiumSnap.data() : null;
+    const owner = await isOwnerUid(uid);
+    const premium = isSubscriptionActive(premiumData);
+    if (owner || premium) {
+      return {
+        allowed: true,
+        unlimited: true,
+        plan: owner ? "owner" : premiumData.planType === "student" ? "student" : "premium",
+        remaining: null,
+        resetAt: null,
+        reservationRequired: false
+      };
+    }
+
+    const state = normalizeImageQuotaState(usageSnap.exists ? usageSnap.data() : {});
+    if (!canReserveImageQuota(state)) {
+      return {
+        allowed: false,
+        unlimited: false,
+        plan: "free",
+        remaining: 0,
+        resetAt: state.windowEndsAt,
+        reservationRequired: false
+      };
+    }
+
+    const reserved = reserveImageQuotaState(state);
+    tx.set(ref, {
+      successCount: reserved.successCount,
+      pendingCount: reserved.pendingCount,
+      windowEndsAt: reserved.windowEndsAt || null,
+      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+    }, { merge: true });
+    return {
+      allowed: true,
+      unlimited: false,
+      plan: "free",
+      remaining: Math.max(0, IMAGE_QUOTA_LIMIT - reserved.successCount - reserved.pendingCount),
+      resetAt: reserved.windowEndsAt || null,
+      reservationRequired: true
+    };
+  });
+}
+
+async function completeImageQuotaReservation(uid) {
+  const ref = db.collection("imageUsage").doc(uid);
+  return db.runTransaction(async tx => {
+    const snap = await tx.get(ref);
+    const state = normalizeImageQuotaState(snap.exists ? snap.data() : {});
+    const completed = completeImageQuotaState(state, Date.now());
+    tx.set(ref, {
+      successCount: completed.successCount,
+      pendingCount: completed.pendingCount,
+      windowEndsAt: completed.windowEndsAt || null,
+      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+    }, { merge: true });
+    return imageQuotaSnapshot(completed);
+  });
+}
+
+async function releaseImageQuotaReservation(uid) {
+  const ref = db.collection("imageUsage").doc(uid);
+  await db.runTransaction(async tx => {
+    const snap = await tx.get(ref);
+    const state = normalizeImageQuotaState(snap.exists ? snap.data() : {});
+    const released = releaseImageQuotaState(state);
+    tx.set(ref, {
+      successCount: released.successCount,
+      pendingCount: released.pendingCount,
+      windowEndsAt: released.windowEndsAt || null,
+      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+    }, { merge: true });
   });
 }
 
@@ -1722,14 +1803,20 @@ async function logCapability(categoryId, provider, result, code, message, durati
 // IMAGE GENERATION: OpenAI-compatible and Gemini-native image providers.
 app.post("/api/images/generate", requireUser, requireEnabledAPICategory("image-generation"), async (req, res) => {
   const startedAt = Date.now();
+  let quotaReserved = false;
   if (!firebaseReady) return sendError(res, 503, "Image Generation database প্রস্তুত নয়।");
   try {
     const prompt = safeText(req.body?.prompt, 3000);
     if (!prompt) return sendError(res, 400, "ছবি তৈরির জন্য একটি Prompt দিতে হবে।");
     const allowedSizes = new Set(["1024x1024", "1024x1536", "1536x1024"]);
     const size = allowedSizes.has(req.body?.size) ? req.body.size : "1024x1024";
-    const quota = await reserveMessage(req.user.uid, req.isAnonymous);
-    if (!quota.allowed) return res.status(429).json({ ok: false, error: "আপনার আজকের চ্যাট লিমিট শেষ!", limit: quota.limit });
+    if (req.isAnonymous) {
+      return res.status(403).json({
+        ok: false,
+        code: "LOGIN_REQUIRED",
+        error: "ছবি তৈরি করতে হলে আগে লগইন করতে হবে।"
+      });
+    }
 
     const configSnap = await db.collection("adminSettings").doc("apiProviders_image-generation").get();
     const config = configSnap.exists ? configSnap.data() : {};
@@ -1752,7 +1839,22 @@ app.post("/api/images/generate", requireUser, requireEnabledAPICategory("image-g
     const primaryId = safeText(config?.primaryProviderId, 64);
     enabled.sort((a, b) => a.id === primaryId ? -1 : b.id === primaryId ? 1
       : (Number(a.priority) || 0) - (Number(b.priority) || 0));
-    if (!enabled.length) return sendError(res, 503, "Image Generation-এর জন্য OpenAI-compatible অথবা Gemini Native Image Provider চালু ও সংরক্ষণ করা হয়নি।");
+    if (!enabled.length) return sendError(res, 503, "Image Generation-এর জন্য OpenAI-compatible অথবা Gemini Native Image Provider চালু ও সংরক্ষণ করা হয়নি。");
+
+    const quota = await reserveImageQuota(req.user.uid);
+    if (!quota.allowed) {
+      const waitMs = Math.max(0, Number(quota.resetAt || 0) - Date.now());
+      return res.status(429).json({
+        ok: false,
+        code: "IMAGE_QUOTA_EXHAUSTED",
+        error: "তোমার ৩টি ছবি তৈরির সুযোগ শেষ। ৭ ঘণ্টা পূর্ণ হলে আবার ছবি তৈরি করতে পারবে।",
+        limit: IMAGE_QUOTA_LIMIT,
+        remaining: 0,
+        resetAt: quota.resetAt,
+        retryAfterMs: waitMs
+      });
+    }
+    quotaReserved = quota.reservationRequired === true;
 
     let lastError = null;
     for (const provider of enabled) {
@@ -1817,11 +1919,15 @@ app.post("/api/images/generate", requireUser, requireEnabledAPICategory("image-g
         }
         await logCapability("image-generation", provider, "success", "IMAGE_GENERATION_OK",
           "Image generated.", Date.now() - providerStartedAt, req.user.uid);
+        const finalQuota = quotaReserved
+          ? await completeImageQuotaReservation(req.user.uid)
+          : quota;
+        quotaReserved = false;
         res.set("Cache-Control", "no-store");
         return res.json({
           ok: true, image: imageResult.image, format: imageResult.format,
           mimeType: imageResult.mimeType, revisedPrompt: imageResult.revisedPrompt || null,
-          provider: safeText(provider.name, 80), quota, durationMs: Date.now() - startedAt
+          provider: safeText(provider.name, 80), quota: finalQuota, durationMs: Date.now() - startedAt
         });
       } catch (error) {
         lastError = error;
@@ -1830,14 +1936,31 @@ app.post("/api/images/generate", requireUser, requireEnabledAPICategory("image-g
           Date.now() - providerStartedAt, req.user.uid, Number(error?.status || error?.response?.status || 0) || null);
       }
     }
+    if (quotaReserved) {
+      await releaseImageQuotaReservation(req.user.uid);
+      quotaReserved = false;
+    }
     const safeError = safeProviderTestError(lastError || new Error("No image provider responded"));
+    const providerStatus = Number(lastError?.status || lastError?.response?.status || 0);
     console.error("Image generation failed for all configured providers:", safeError.code);
+    if (providerStatus === 429) {
+      return res.status(429).json({
+        ok: false,
+        code: "IMAGE_PROVIDER_RATE_LIMIT",
+        error: "ছবি তৈরির সেবার সাময়িক সীমা শেষ হয়েছে। পরে আবার চেষ্টা করো।"
+      });
+    }
     return res.status(502).json({
       ok: false, code: safeError.code,
       error: "ছবি তৈরি করা যায়নি। Provider Settings ও API Model যাচাই করে আবার চেষ্টা করো।",
       durationMs: Date.now() - startedAt
     });
   } catch (error) {
+    if (quotaReserved) {
+      try { await releaseImageQuotaReservation(req.user.uid); }
+      catch (releaseError) { console.error("Image quota reservation release failed:", releaseError.message); }
+      quotaReserved = false;
+    }
     console.error("Image generation request failed:", error.message);
     return sendError(res, 500, "ছবি তৈরি করা যায়নি। কিছুক্ষণ পর আবার চেষ্টা করো।");
   }
