@@ -36,3 +36,18 @@ export function extractGeminiImageResult(payload) {
   }
   throw new Error("Gemini returned no supported image data");
 }
+
+export function extractCloudflareImageResult(payload) {
+  const data = payload?.result?.image
+    || payload?.result?.images?.[0]
+    || payload?.image;
+  if (typeof data !== "string" || !validBase64(data)) {
+    throw new Error("Cloudflare Workers AI returned no valid image data");
+  }
+  return {
+    image: "data:image/png;base64," + data,
+    format: "data-url",
+    mimeType: "image/png",
+    revisedPrompt: ""
+  };
+}
