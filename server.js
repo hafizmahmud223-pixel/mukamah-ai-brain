@@ -1884,10 +1884,21 @@ app.post("/api/images/generate", requireUser, requireEnabledAPICategory("image-g
               // FLUX.1 schnell accepts prompt and steps (not num_steps/width/height).
               body: JSON.stringify({ prompt, steps: 4 })
             });
-            const payload = await response.json().catch(() => ({}));
+            const responseText = await response.text();
+            let payload = {};
+            try { payload = responseText ? JSON.parse(responseText) : {}; } catch {}
             if (!response.ok || payload?.success === false) {
+              const cloudflareErrors = Array.isArray(payload?.errors)
+                ? payload.errors.slice(0, 5).map(item => ({
+                    code: Number(item?.code) || null,
+                    message: safeText(item?.message, 300)
+                  }))
+                : [];
               const error = new Error("Cloudflare Workers AI image generation request failed");
               error.status = response.status || 502;
+              error.providerDetails = cloudflareErrors.length
+                ? cloudflareErrors
+                : safeText(payload?.messages?.join?.("; ") || responseText, 500);
               throw error;
             }
             imageResult = extractCloudflareImageResult(payload);
@@ -1934,6 +1945,12 @@ app.post("/api/images/generate", requireUser, requireEnabledAPICategory("image-g
       } catch (error) {
         lastError = error;
         const safeError = safeProviderTestError(error);
+        console.error("Image generation provider failed:", provider.name, {
+          status: Number(error?.status || error?.response?.status || 0) || null,
+          code: error?.code || null,
+          message: safeText(error?.message, 300),
+          providerDetails: error?.providerDetails || null
+        });
         await logCapability("image-generation", provider, "error", safeError.code, safeError.message,
           Date.now() - providerStartedAt, req.user.uid, Number(error?.status || error?.response?.status || 0) || null);
       }
