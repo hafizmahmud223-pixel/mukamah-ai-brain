@@ -1,5 +1,6 @@
 export const IMAGE_QUOTA_LIMIT = 3;
 export const IMAGE_QUOTA_WINDOW_MS = 7 * 60 * 60 * 1000;
+export const IMAGE_QUOTA_RESERVATION_TTL_MS = 5 * 60 * 1000;
 
 function finiteNonNegative(value) {
   const number = Number(value);
@@ -8,16 +9,23 @@ function finiteNonNegative(value) {
 
 export function normalizeImageQuotaState(raw = {}, now = Date.now()) {
   let successCount = Math.min(IMAGE_QUOTA_LIMIT, Math.floor(finiteNonNegative(raw.successCount)));
-  let pendingCount = Math.min(IMAGE_QUOTA_LIMIT, Math.floor(finiteNonNegative(raw.pendingCount)));
+  let reservations = raw.pendingReservations && typeof raw.pendingReservations === "object"
+    && !Array.isArray(raw.pendingReservations) ? { ...raw.pendingReservations } : {};
+  for (const [id, createdAt] of Object.entries(reservations)) {
+    const timestamp = finiteNonNegative(createdAt);
+    if (!timestamp || now - timestamp > IMAGE_QUOTA_RESERVATION_TTL_MS) {
+      delete reservations[id];
+    }
+  }
   let windowEndsAt = finiteNonNegative(raw.windowEndsAt);
 
   if (windowEndsAt > 0 && windowEndsAt <= now) {
     successCount = 0;
-    pendingCount = 0;
+    reservations = {};
     windowEndsAt = 0;
   }
 
-  return { successCount, pendingCount, windowEndsAt };
+  return { successCount, pendingReservations: reservations, pendingCount: Object.keys(reservations).length, windowEndsAt };
 }
 
 export function canReserveImageQuota(state) {
@@ -25,35 +33,31 @@ export function canReserveImageQuota(state) {
   return state.successCount + state.pendingCount < IMAGE_QUOTA_LIMIT;
 }
 
-export function reserveImageQuotaState(state) {
-  if (!canReserveImageQuota(state)) {
-    throw new Error("Image quota is exhausted");
-  }
-  return {
-    ...state,
-    pendingCount: state.pendingCount + 1
-  };
+export function reserveImageQuotaState(state, reservationId, now = Date.now()) {
+  if (!canReserveImageQuota(state)) throw new Error("Image quota is exhausted");
+  if (typeof reservationId !== "string" || !reservationId) throw new Error("Image quota reservation ID is required");
+  const pendingReservations = { ...state.pendingReservations, [reservationId]: now };
+  return { ...state, pendingReservations, pendingCount: Object.keys(pendingReservations).length };
 }
 
-export function completeImageQuotaState(state, now = Date.now()) {
-  if (state.pendingCount < 1) {
-    throw new Error("No pending image quota reservation");
+export function completeImageQuotaState(state, reservationId, now = Date.now()) {
+  if (!Object.prototype.hasOwnProperty.call(state.pendingReservations, reservationId)) {
+    throw new Error("Image quota reservation is missing or expired");
   }
-
+  const pendingReservations = { ...state.pendingReservations };
+  delete pendingReservations[reservationId];
   const successCount = Math.min(IMAGE_QUOTA_LIMIT, state.successCount + 1);
-  const pendingCount = Math.max(0, state.pendingCount - 1);
+  const pendingCount = Object.keys(pendingReservations).length;
   const windowEndsAt = successCount >= IMAGE_QUOTA_LIMIT
     ? now + IMAGE_QUOTA_WINDOW_MS
     : 0;
-
-  return { successCount, pendingCount, windowEndsAt };
+  return { successCount, pendingReservations, pendingCount, windowEndsAt };
 }
 
-export function releaseImageQuotaState(state) {
-  return {
-    ...state,
-    pendingCount: Math.max(0, state.pendingCount - 1)
-  };
+export function releaseImageQuotaState(state, reservationId) {
+  const pendingReservations = { ...state.pendingReservations };
+  if (reservationId) delete pendingReservations[reservationId];
+  return { ...state, pendingReservations, pendingCount: Object.keys(pendingReservations).length };
 }
 
 export function imageQuotaSnapshot(state) {
