@@ -232,7 +232,7 @@ async function reserveMessage(uid, anonymous) {
   });
 }
 
-async function reserveImageQuota(uid) {
+async function reserveImageQuota(uid, reservationId) {
   const ref = db.collection("imageUsage").doc(uid);
   return db.runTransaction(async tx => {
     const usageSnap = await tx.get(ref);
@@ -263,10 +263,10 @@ async function reserveImageQuota(uid) {
       };
     }
 
-    const reserved = reserveImageQuotaState(state);
+    const reserved = reserveImageQuotaState(state, reservationId, Date.now());
     tx.set(ref, {
       successCount: reserved.successCount,
-      pendingCount: reserved.pendingCount,
+      pendingReservations: reserved.pendingReservations,
       windowEndsAt: reserved.windowEndsAt || null,
       updatedAt: admin.firestore.FieldValue.serverTimestamp()
     }, { merge: true });
@@ -281,15 +281,15 @@ async function reserveImageQuota(uid) {
   });
 }
 
-async function completeImageQuotaReservation(uid) {
+async function completeImageQuotaReservation(uid, reservationId) {
   const ref = db.collection("imageUsage").doc(uid);
   return db.runTransaction(async tx => {
     const snap = await tx.get(ref);
     const state = normalizeImageQuotaState(snap.exists ? snap.data() : {});
-    const completed = completeImageQuotaState(state, Date.now());
+    const completed = completeImageQuotaState(state, reservationId, Date.now());
     tx.set(ref, {
       successCount: completed.successCount,
-      pendingCount: completed.pendingCount,
+      pendingReservations: completed.pendingReservations,
       windowEndsAt: completed.windowEndsAt || null,
       updatedAt: admin.firestore.FieldValue.serverTimestamp()
     }, { merge: true });
@@ -297,15 +297,15 @@ async function completeImageQuotaReservation(uid) {
   });
 }
 
-async function releaseImageQuotaReservation(uid) {
+async function releaseImageQuotaReservation(uid, reservationId) {
   const ref = db.collection("imageUsage").doc(uid);
   await db.runTransaction(async tx => {
     const snap = await tx.get(ref);
     const state = normalizeImageQuotaState(snap.exists ? snap.data() : {});
-    const released = releaseImageQuotaState(state);
+    const released = releaseImageQuotaState(state, reservationId);
     tx.set(ref, {
       successCount: released.successCount,
-      pendingCount: released.pendingCount,
+      pendingReservations: released.pendingReservations,
       windowEndsAt: released.windowEndsAt || null,
       updatedAt: admin.firestore.FieldValue.serverTimestamp()
     }, { merge: true });
@@ -1803,6 +1803,7 @@ async function logCapability(categoryId, provider, result, code, message, durati
 // IMAGE GENERATION: OpenAI-compatible and Gemini-native image providers.
 app.post("/api/images/generate", requireUser, requireEnabledAPICategory("image-generation"), async (req, res) => {
   const startedAt = Date.now();
+  const imageReservationId = crypto.randomUUID();
   let quotaReserved = false;
   if (!firebaseReady) return sendError(res, 503, "Image Generation database প্রস্তুত নয়।");
   try {
@@ -1841,7 +1842,7 @@ app.post("/api/images/generate", requireUser, requireEnabledAPICategory("image-g
       : (Number(a.priority) || 0) - (Number(b.priority) || 0));
     if (!enabled.length) return sendError(res, 503, "Image Generation-এর জন্য OpenAI-compatible অথবা Gemini Native Image Provider চালু ও সংরক্ষণ করা হয়নি。");
 
-    const quota = await reserveImageQuota(req.user.uid);
+    const quota = await reserveImageQuota(req.user.uid, imageReservationId);
     if (!quota.allowed) {
       const waitMs = Math.max(0, Number(quota.resetAt || 0) - Date.now());
       return res.status(429).json({
@@ -1920,7 +1921,7 @@ app.post("/api/images/generate", requireUser, requireEnabledAPICategory("image-g
         await logCapability("image-generation", provider, "success", "IMAGE_GENERATION_OK",
           "Image generated.", Date.now() - providerStartedAt, req.user.uid);
         const finalQuota = quotaReserved
-          ? await completeImageQuotaReservation(req.user.uid)
+          ? await completeImageQuotaReservation(req.user.uid, imageReservationId)
           : quota;
         quotaReserved = false;
         res.set("Cache-Control", "no-store");
@@ -1937,7 +1938,7 @@ app.post("/api/images/generate", requireUser, requireEnabledAPICategory("image-g
       }
     }
     if (quotaReserved) {
-      await releaseImageQuotaReservation(req.user.uid);
+      await releaseImageQuotaReservation(req.user.uid, imageReservationId);
       quotaReserved = false;
     }
     const safeError = safeProviderTestError(lastError || new Error("No image provider responded"));
