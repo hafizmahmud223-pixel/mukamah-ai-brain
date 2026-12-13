@@ -1865,13 +1865,13 @@ app.post("/api/images/generate", requireUser, requireEnabledAPICategory("image-g
         if (provider.protocol === "cloudflare-workers-ai") {
           const accountId = process.env.CLOUDFLARE_ACCOUNT_ID.trim();
           const apiToken = process.env.CLOUDFLARE_API_TOKEN.trim();
-          const [width, height] = size.split("x").map(Number);
           const controller = new AbortController();
           const timeout = setTimeout(() => controller.abort(), 90000);
           try {
+            // Keep the Workers AI model identifier's @cf/ path separators intact.
             const endpoint = "https://api.cloudflare.com/client/v4/accounts/"
               + encodeURIComponent(accountId) + "/ai/run/"
-              + encodeURIComponent(provider.model);
+              + provider.model;
             const response = await fetch(endpoint, {
               method: "POST",
               headers: {
@@ -1881,7 +1881,8 @@ app.post("/api/images/generate", requireUser, requireEnabledAPICategory("image-g
               },
               redirect: "error",
               signal: controller.signal,
-              body: JSON.stringify({ prompt, width, height, num_steps: 4 })
+              // FLUX.1 schnell accepts prompt and steps (not num_steps/width/height).
+              body: JSON.stringify({ prompt, steps: 4 })
             });
             const payload = await response.json().catch(() => ({}));
             if (!response.ok || payload?.success === false) {
