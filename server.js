@@ -2839,7 +2839,7 @@ app.post("/api/vision/analyze", requireUser, requireEnabledAPICategory("image-un
     const imageData = typeof req.body?.imageData === "string" ? req.body.imageData : "";
     const prompt = safeText(req.body?.prompt, 2000) || "ছবিটিতে কী দেখা যাচ্ছে? বিস্তারিতভাবে বর্ণনা করো।";
     const image = parseVisionImageData(imageData, 8 * 1024 * 1024);
-    if (!image) return sendError(res, 400, "PNG, JPEG অথবা WEBP ছবির সঠিক Base64 Data URL দিতে হবে; ছবির আকার সর্বোচ্চ ১ MB।");
+    if (!image) return sendError(res, 400, "PNG, JPEG অথবা WEBP ছবির সঠিক Base64 Data URL দিতে হবে; ছবির আকার সর্বোচ্চ ৮ MB।");
 
     const quota = await reserveMessage(req.user.uid, req.isAnonymous);
     if (!quota.allowed) {
