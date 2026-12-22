@@ -496,6 +496,53 @@ async function getAIProviderAttempts() {
   }
   return attempts;
 }
+// IMAGE PROMPT TRANSLATOR
+// Convert Bengali image instructions to English while preserving the user's intent.
+async function translateImagePromptToEnglish(prompt) {
+  const originalPrompt = safeText(prompt, 3000);
+  if (!originalPrompt) throw new Error("Image prompt is empty");
+
+  const attempts = await getAIProviderAttempts();
+  if (!attempts.length) return originalPrompt;
+
+  const systemPrompt = [
+    "You are a precise image-generation prompt translator.",
+    "Translate the user's prompt into clear, natural English.",
+    "Preserve the exact meaning and intent.",
+    "Preserve every requested subject, object, action, relationship, and location.",
+    "Do not add people, animals, objects, backgrounds, decorations, or visual details.",
+    "Do not remove, replace, or reinterpret anything the user requested.",
+    "Do not invent details or turn the request into a different scene.",
+    "Return only the translated English prompt, with no explanation or quotation marks."
+  ].join("\n");
+
+  for (const provider of attempts) {
+    try {
+      const result = await provider.client.chat.completions.create({
+        model: provider.model,
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: originalPrompt }
+        ],
+        temperature: 0,
+        max_tokens: 500
+      });
+
+      const translated = safeText(result.choices?.[0]?.message?.content, 3000);
+      if (translated) return translated;
+    } catch (error) {
+      console.error(
+        "Image prompt translation failed:",
+        provider.name,
+        error.status || error.code || "request_error"
+      );
+    }
+  }
+
+  // Keep the existing behavior if translation providers are unavailable.
+  return originalPrompt;
+}
+
 async function askAI(message, history = []) {
   const recentHistory = history
     .filter(m => ["user", "assistant"].includes(m?.role))
@@ -1837,8 +1884,9 @@ app.post("/api/images/generate", requireUser, requireEnabledAPICategory("image-g
   let quotaReserved = false;
   if (!firebaseReady) return sendError(res, 503, "Image Generation database প্রস্তুত নয়।");
   try {
-    const prompt = safeText(req.body?.prompt, 3000);
-    if (!prompt) return sendError(res, 400, "ছবি তৈরির জন্য একটি Prompt দিতে হবে।");
+    const originalPrompt = safeText(req.body?.prompt, 3000);
+    if (!originalPrompt) return sendError(res, 400, "ছবি তৈরির জন্য একটি Prompt দিতে হবে।");
+    const prompt = await translateImagePromptToEnglish(originalPrompt);
     const allowedSizes = new Set(["1024x1024", "1024x1536", "1536x1024"]);
     const size = allowedSizes.has(req.body?.size) ? req.body.size : "1024x1024";
     if (req.isAnonymous) {
