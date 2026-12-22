@@ -497,9 +497,30 @@ async function getAIProviderAttempts() {
   return attempts;
 }
 async function askAI(message, history = []) {
+  const recentHistory = history
+    .filter(m => ["user", "assistant"].includes(m?.role))
+    .slice(-12)
+    .map(m => ({ role: m.role, content: safeText(m.content, 6000) }));
+
+  // Android records a successful image-generation event in the local chat history.
+  // Promote that explicit event into a high-priority context note so the text model
+  // does not incorrectly deny generating an image during follow-up questions.
+  const imageGenerationPromptTurn = recentHistory.find(m =>
+    m.role === "user" && m.content.includes("আমি এই প্রম্পট দিয়ে একটি ছবি তৈরি করেছি:")
+  );
+  const imageGenerationSuccessTurn = recentHistory.find(m =>
+    m.role === "assistant" && m.content.includes("তোমার দেওয়া প্রম্পট অনুযায়ী একটি ছবি তৈরি করা হয়েছে।")
+  );
+
   const messages = [
     { role: "system", content: SYSTEM_PROMPT },
-    ...history.filter(m => ["user", "assistant"].includes(m?.role)).slice(-12).map(m => ({ role: m.role, content: safeText(m.content, 6000) })),
+    ...(imageGenerationPromptTurn && imageGenerationSuccessTurn ? [{
+      role: "system",
+      content: "গুরুত্বপূর্ণ কথোপকথন-অবস্থা: এই চ্যাটে MUKAMAH AI-এর Image Generation API সফলভাবে ব্যবহার করে একটি ছবি তৈরি করা হয়েছে। ব্যবহারকারীর মূল প্রম্পট: " +
+        imageGenerationPromptTurn.content.slice("আমি এই প্রম্পট দিয়ে একটি ছবি তৈরি করেছি:".length).trim() +
+        "। তাই ব্যবহারকারী 'তুমি কী তৈরি করেছ?' বা এ ধরনের প্রশ্ন করলে সত্যভাবে বলবে যে MUKAMAH AI ছবিটি তৈরি করেছে। তবে ছবির পিক্সেল বা দৃশ্য আলাদাভাবে Vision API দিয়ে বিশ্লেষণ না করা হলে ছবিতে বাস্তবে কী দেখা যাচ্ছে তা দেখেছ বলে দাবি করবে না।"
+    }] : []),
+    ...recentHistory,
     { role: "user", content: message }
   ];
   const attempts = await getAIProviderAttempts();
