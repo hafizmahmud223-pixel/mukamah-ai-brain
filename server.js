@@ -726,8 +726,61 @@ app.get("/api/health", (_req, res) => res.json({
   search: process.env.LANGSEARCH_API_KEY ? "LangSearch" : "not configured"
 }));
 
+// Registered-account chat history. Every query is scoped to the authenticated UID.
+app.get("/api/chats", requireUser, async (req, res) => {
+  try {
+    if (req.isAnonymous) return res.json({ ok: true, chats: [] });
+    const snapshot = await db.collection("chats")
+      .doc(req.user.uid)
+      .collection("items")
+      .orderBy("updatedAt", "desc")
+      .limit(100)
+      .get();
+    const chats = snapshot.docs.map(doc => {
+      const data = doc.data() || {};
+      const messages = Array.isArray(data.messages) ? data.messages : [];
+      const firstUserMessage = messages.find(item => item?.role === "user" && typeof item.content === "string");
+      return {
+        chatId: doc.id,
+        title: safeText(firstUserMessage?.content, 100) || "নতুন চ্যাট",
+        updatedAt: data.updatedAt || data.createdAt || null,
+        messageCount: messages.length
+      };
+    }).filter(chat => chat.messageCount > 0);
+    return res.json({ ok: true, chats });
+  } catch (error) {
+    console.error("List chats:", error);
+    return sendError(res, 500, "চ্যাটের ইতিহাস লোড করা যায়নি।");
+  }
+});
+
+app.get("/api/chats/:chatId", requireUser, async (req, res) => {
+  try {
+    if (req.isAnonymous) return sendError(res, 403, "Guest Chat History সংরক্ষিত হয় না।");
+    const chatId = safeText(req.params.chatId, 150);
+    if (!chatId) return sendError(res, 400, "সঠিক Chat ID দিতে হবে।");
+    const ref = db.collection("chats").doc(req.user.uid).collection("items").doc(chatId);
+    const snapshot = await ref.get();
+    if (!snapshot.exists) return sendError(res, 404, "চ্যাটটি পাওয়া যায়নি।");
+    const data = snapshot.data() || {};
+    return res.json({
+      ok: true,
+      chat: {
+        chatId: snapshot.id,
+        createdAt: data.createdAt || null,
+        updatedAt: data.updatedAt || data.createdAt || null,
+        messages: Array.isArray(data.messages) ? data.messages : []
+      }
+    });
+  } catch (error) {
+    console.error("Load chat:", error);
+    return sendError(res, 500, "চ্যাট খোলা যায়নি।");
+  }
+});
+
 app.post("/api/chats/new", requireUser, async (req, res) => {
   try {
+    if (req.isAnonymous) return res.json({ ok: true, chatId: null });
     const status = await accountStatus(req.user.uid, req.isAnonymous);
     if (!status.allowed && status.plan !== "free") return sendError(res, 429, "আজকের চ্যাট লিমিট শেষ।");
     if (!status.unlimited && status.plan === "free" && status.chats >= 3) return sendError(res, 429, "আজকের ফ্রি চ্যাট লিমিট শেষ।");
